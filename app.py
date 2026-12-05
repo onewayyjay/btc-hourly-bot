@@ -53,7 +53,7 @@ def features(d):
     f['low_shift']=d.low.rolling(6).min()/d.low.shift(6).rolling(6).min()-1
     f['efficiency']=(c-c.shift(12)).abs()/c.diff().abs().rolling(12).sum().replace(0,np.nan)
     # Standard recursive Supertrend bands, using trailing ATR.
-    mid=(d.high+d.low)/2; upper=(mid+3*atr).to_numpy(); lower=(mid-3*atr).to_numpy(); close=c.to_numpy(); direction=np.full(len(c),np.nan); line=np.full(len(c),np.nan)
+    mid=(d.high+d.low)/2; upper=(mid+3*atr).to_numpy(copy=True); lower=(mid-3*atr).to_numpy(copy=True); close=c.to_numpy(); direction=np.full(len(c),np.nan); line=np.full(len(c),np.nan)
     for i in range(len(c)):
         if not np.isfinite(upper[i]+lower[i]+close[i]): continue
         if i==0 or not np.isfinite(direction[i-1]+close[i-1]):
