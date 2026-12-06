@@ -38,7 +38,31 @@ import json, threading, time, sqlite3, os
 from collections import deque
 import websocket
 
-class LiveV32:
+def liquidity_sweep(trades, now):
+    """Detect a recent sweep/reclaim of the preceding five-minute trade range.
+    Uses Coinbase executed prices only, not inferred stop orders.
+    """
+    out={}
+    if not trades or not 0 <= now-trades[-1][0] <= 10: return out
+    if trades[0][0]>now-330: return out
+    base=[x for x in trades if now-330<=x[0]<now-30]
+    recent=[x for x in trades if now-30<=x[0]<=now]
+    if len(base)<30 or len(recent)<10: return out
+    hi=max(x[1] for x in base); lo=min(x[1] for x in base)
+    if hi<=lo or lo<=0: return out
+    out.update(sweep_high=hi,sweep_low=lo,sweep_signal=0)
+    # Require a two-basis-point breach and a one-basis-point reclaim.
+    upper=[x for x in recent if x[1]>=hi*1.0002]
+    lower=[x for x in recent if x[1]<=lo*.9998]
+    last=recent[-1][1]; volume=sum(x[2] for x in recent)
+    imbalance=sum(x[2]*x[3] for x in recent)/volume if volume>0 else 0
+    if lower and not upper and last>=lo*1.0001 and recent[-1][0]>lower[-1][0]:
+        out['sweep_signal']=1; out['sweep_confirmed']=int(imbalance>.10)
+    elif upper and not lower and last<=hi*.9999 and recent[-1][0]>upper[-1][0]:
+        out['sweep_signal']=-1; out['sweep_confirmed']=int(imbalance<-.10)
+    return out
+
+class LiveV33:
     def __init__(self):
         self.changed=threading.Condition(); self.revision=0
         self.lock=threading.Lock(); self.trades=deque(maxlen=30000); self.oracle=None; self.connected_since=0; self.bids={}; self.asks={}; self.book_time=0; self.book_ready=False
@@ -119,6 +143,8 @@ class LiveV32:
                     if volume>0:
                         out[f'cvd_{n}']=sum(x[2]*x[3] for x in recent)
                         out[f'flow_{n}']=out[f'cvd_{n}']/volume
+        if started and now-started>=330:
+            out.update(liquidity_sweep(trades,now))
         return out
     def snapshot(self):
         now=time.time()
@@ -132,7 +158,7 @@ class LiveV32:
         return last,oracle,flow,len(recent)
 
 @st.cache_resource
-def live_v32(): return LiveV32()
+def live_v33(): return LiveV33()
 
 def validate_candles(rows, now):
     df=pd.DataFrame(rows,columns=['time','low','high','open','close','volume'])
@@ -170,7 +196,7 @@ def candles():
     except (requests.RequestException,ValueError,TypeError,KeyError,StopIteration,IndexError) as e: errors.append(f'Kraken: {e}')
     raise ValueError(' | '.join(errors))
 
-class BackgroundV32:
+class BackgroundV33:
     def __init__(self):
         self.lock=threading.Lock(); self.data={}; self.errors={}
         for key,fn,interval in [('candles',candles,20),('kraken',kraken_spot,3),('futures',futures,30)]:
@@ -204,7 +230,7 @@ def futures():
     return {k:float(x[k]) for k in ('openInterest','fundingRate','markPrice') if x.get(k) is not None and math.isfinite(float(x[k]))}
 
 @st.cache_resource
-def background_v32(): return BackgroundV32()
+def background_v33(): return BackgroundV33()
 
 def enhanced(c,df,price,target,minutes,flow,extra):
     probs,eff,sigma,score,e9,e21=predict(c,price,target,minutes,flow)
@@ -222,6 +248,12 @@ def enhanced(c,df,price,target,minutes,flow,extra):
         p=probability(price,target,minutes,sigma,.10*sigma*signal*min(10,minutes)/minutes)
         probs['VWAP trend']=p; signals.append(p)
     probs['Hybrid']=.8*old+.2*float(np.mean(signals)) if signals else old
+    probs['V3.2 baseline']=probs['Hybrid']
+    if extra.get('sweep_confirmed') and extra.get('sweep_signal'):
+        signal=extra['sweep_signal']
+        p=probability(price,target,minutes,sigma,.15*sigma*signal*min(2,minutes)/minutes)
+        probs['Liquidity sweep']=p
+        probs['Hybrid']=.95*probs['Hybrid']+.05*p
     return probs,eff,sigma,score,e9,e21
 
 def probability(price,target,minutes,sigma,drift=0):
@@ -295,7 +327,7 @@ class EventEngine:
         probs,eff,sigma,score,e9,e21=enhanced(c,df,price,self.target,seconds/60,flow,extra)
         return dict(now=now,seconds=seconds,tick=tick,price=price,flow=flow,count=count,c=c,candle_source=candle_source,extra=extra,spot=spot,spot_error=spot_error,fut=fut,fut_error=fut_error,probs=probs,eff=eff,sigma=sigma,score=score,e9=e9,e21=e21,ms=(time.perf_counter()-started)*1000,completed=time.time())
 
-DB=os.environ.get('BTC_PAPER_DB','btc_paper_v32.sqlite')
+DB=os.environ.get('BTC_PAPER_DB','btc_paper_v33.sqlite')
 def db():
     con=sqlite3.connect(DB,timeout=10)
     con.execute('CREATE TABLE IF NOT EXISTS forecasts (hour TEXT, bucket INTEGER, model TEXT, p REAL, target REAL, source TEXT, recorded TEXT, outcome INTEGER, PRIMARY KEY(hour,bucket,model,source))')
@@ -311,20 +343,20 @@ def history():
     with db() as con: return pd.read_sql_query('SELECT * FROM forecasts ORDER BY hour DESC,bucket,model',con)
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hourly Hybrid V3.2',page_icon='📈')
-    st.title('BTC Hourly Hybrid V3.2'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
-    feed=live_v32(); bg=background_v32(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
+    st.set_page_config(page_title='BTC Hourly Hybrid V3.3',page_icon='📈')
+    st.title('BTC Hourly Hybrid V3.3'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    feed=live_v33(); bg=background_v33(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
     st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
     source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
     target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
     tracking=st.checkbox('Enable paper prediction logging (shared app storage)',value=False)
     st.caption('One snapshot per model per 5-minute interval. Logs may disappear on cloud restart. Do not enter personal information.')
     config=(source,target,end.isoformat())
-    engine=st.session_state.get('event_engine_v32')
-    if engine is None or st.session_state.get('event_config_v32')!=config or not engine.thread.is_alive():
+    engine=st.session_state.get('event_engine_v33')
+    if engine is None or st.session_state.get('event_config_v33')!=config or not engine.thread.is_alive():
         if engine is not None: engine.stop()
         engine=EventEngine(feed,bg,source,target,end)
-        st.session_state['event_engine_v32']=engine; st.session_state['event_config_v32']=config
+        st.session_state['event_engine_v33']=engine; st.session_state['event_config_v33']=config
     @st.fragment(run_every='2s')
     def dashboard():
         now=pd.Timestamp.now(tz='UTC')
@@ -356,8 +388,16 @@ if __name__=='__main__':
             if fut is None: st.caption('Kraken futures: '+str(fut_error))
             if 'depth' not in extra: st.caption('Order book unavailable / warming up')
             if 'flow_300' not in extra: st.caption('Five-minute trade coverage incomplete')
+        with st.expander('Liquidity sweep radar',expanded=True):
+            if 'sweep_signal' not in extra: st.caption('Warming up: requires 5.5 minutes of retained Coinbase trades.')
+            else:
+                st.write(f"Recent high ${extra['sweep_high']:,.2f} | low ${extra['sweep_low']:,.2f}")
+                signal=extra['sweep_signal']
+                st.write('Bullish low sweep / reclaim' if signal>0 else 'Bearish high sweep / rejection' if signal<0 else 'No recent confirmed price-pattern sweep')
+                if signal: st.caption('Trade-flow confirmation: '+('Yes' if extra.get('sweep_confirmed') else 'No'))
+            st.caption('Coinbase price-pattern proxy; cannot observe hidden stops or prove liquidations. Experimental thresholds.')
         st.metric('Hybrid direction','UP' if probs['Hybrid']>=.5 else 'DOWN',f"UP model estimate {probs['Hybrid']:.1%}",delta_color='off')
-        st.caption('Not calibrated odds. V3 blends 80% V2 baseline with 20% new available signals; weights are experimental, not learned.')
+        st.caption('Not calibrated odds. V3.3 adds a 5% experimental sweep-model blend only when trade flow confirms; V3.2 baseline is retained. Weights are not trained.')
         st.write(f"Regime: {'Trending' if eff>=.30 else 'Mixed / choppy'} | Momentum votes {score:+d}/6 | Volatility {sigma:.3%}/min")
         st.dataframe(pd.DataFrame([{'Model':k,'Direction':'UP' if p>=.5 else 'DOWN','UP estimate':f'{p:.1%}'} for k,p in probs.items()]),hide_index=True)
         st.metric('Distance to target',f'${price-target:+,.2f}')
