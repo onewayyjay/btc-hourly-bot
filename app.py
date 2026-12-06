@@ -574,7 +574,7 @@ class AdaptiveFive(SustainedTrend):
 
 
 def sustained_features(hist, candles_data,n,now, adaptive=False):
-    fast,short,primary,broad,_=(5,30,165,300,10) if adaptive and n==5 else TREND_WINDOWS[n]
+    fast,short,primary,broad,_=(5,30,150,300,10) if adaptive and n==5 else TREND_WINDOWS[n]
     if not hist or not 0<=now-hist[-1][0]<=4: return None
     t,p=hist[-1]
     # Use only uninterrupted recent live samples; historical Coinbase closes seed
@@ -764,8 +764,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V3.9.1',page_icon='📈')
-    st.title('BTC Hybrid V3.9.1'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V3.9.2',page_icon='📈')
+    st.title('BTC Hybrid V3.9.2'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly settlement predictor')
