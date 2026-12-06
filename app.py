@@ -93,15 +93,42 @@ class Live:
 @st.cache_resource
 def live(): return Live()
 
-@st.cache_data(ttl=30,show_spinner=False)
-def candles():
-    a=requests.get(BASE+'/candles',params={'granularity':60},timeout=8); a.raise_for_status()
-    df=pd.DataFrame(a.json(),columns=['time','low','high','open','close','volume'])
-    df['time']=pd.to_datetime(df.time,unit='s',utc=True)
+def validate_candles(rows, now):
+    df=pd.DataFrame(rows,columns=['time','low','high','open','close','volume'])
+    df['time']=pd.to_datetime(pd.to_numeric(df.time),unit='s',utc=True)
+    df['close']=pd.to_numeric(df.close,errors='coerce')
     df=df.sort_values('time').drop_duplicates('time').set_index('time')
-    now=pd.Timestamp.now(tz='UTC'); df=df[df.index+pd.Timedelta(minutes=1)<=now]
-    if len(df)<121 or (now-df.index[-1]).total_seconds()>150 or not (df.index.to_series().diff().dropna().tail(120)==pd.Timedelta(minutes=1)).all() or not np.isfinite(df.close).all() or (df.close<=0).any(): raise ValueError('Missing or invalid candles')
-    return df
+    df=df[(df.index+pd.Timedelta(minutes=1)<=now) & np.isfinite(df.close) & (df.close>0)]
+    expected=pd.date_range(end=now.floor('min')-pd.Timedelta(minutes=1),periods=150,freq='min')
+    # Permit one delayed closing bar, never invent missing price history.
+    for shift in (0,1):
+        idx=expected-pd.Timedelta(minutes=shift)
+        c=df.reindex(idx)
+        if c.close.notna().tail(121).all():
+            return c.loc[c.close.notna()].tail(121)
+    raise ValueError(f'{len(df)} valid closed bars; missing {int(df.reindex(expected).close.isna().sum())}/150 recent minutes; need 121 consecutive bars')
+
+@st.cache_data(ttl=20,show_spinner=False)
+def candles():
+    now=pd.Timestamp.now(tz='UTC'); end=now.floor('min'); start=end-pd.Timedelta(minutes=180)
+    errors=[]; rows=[]
+    for attempt in range(2):
+        try:
+            a=requests.get(BASE+'/candles',params={'granularity':60,'start':start.isoformat(),'end':end.isoformat()},headers={'Cache-Control':'no-cache'},timeout=5); a.raise_for_status()
+            batch=a.json()
+            if not isinstance(batch,list): raise ValueError('Unexpected Coinbase response')
+            rows.extend(batch)
+            return validate_candles(rows,now),'Coinbase Exchange'
+        except (requests.RequestException,ValueError,TypeError,KeyError) as e: errors.append(f'Coinbase attempt {attempt+1}: {e}')
+    try:
+        a=requests.get('https://api.kraken.com/0/public/OHLC',params={'pair':'XBTUSD','interval':1,'since':int(start.timestamp())},timeout=5); a.raise_for_status()
+        data=a.json()
+        if data.get('error'): raise ValueError(str(data['error']))
+        result=data['result']; bars=next(v for k,v in result.items() if k!='last')
+        rows=[[r[0],r[3],r[2],r[1],r[4],r[6]] for r in bars]
+        return validate_candles(rows,now),'Kraken BTC/USD backup'
+    except (requests.RequestException,ValueError,TypeError,KeyError,StopIteration,IndexError) as e: errors.append(f'Kraken: {e}')
+    raise ValueError(' | '.join(errors))
 
 def probability(price,target,minutes,sigma,drift=0):
     if min(price,target,minutes,sigma)<=0: raise ValueError('Invalid model inputs')
@@ -122,7 +149,7 @@ def predict(c,price,target,minutes,flow):
     probs['Hybrid']=sum(probs[k]*v for k,v in weights.items())/sum(weights.values())
     return probs,efficiency,sigma,score,e9,e21
 
-DB=os.environ.get('BTC_PAPER_DB','btc_paper_v2.sqlite')
+DB=os.environ.get('BTC_PAPER_DB','btc_paper_v21.sqlite')
 def db():
     con=sqlite3.connect(DB,timeout=10)
     con.execute('CREATE TABLE IF NOT EXISTS forecasts (hour TEXT, bucket INTEGER, model TEXT, p REAL, target REAL, source TEXT, recorded TEXT, outcome INTEGER, PRIMARY KEY(hour,bucket,model,source))')
@@ -136,8 +163,8 @@ def history():
     with db() as con: return pd.read_sql_query('SELECT * FROM forecasts ORDER BY hour DESC,bucket,model',con)
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hourly Hybrid V2',page_icon='📈')
-    st.title('BTC Hourly Hybrid V2'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hourly Hybrid V2.1',page_icon='📈')
+    st.title('BTC Hourly Hybrid V2.1'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     feed=live(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
     st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
     source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
@@ -149,18 +176,22 @@ if __name__=='__main__':
         now=pd.Timestamp.now(tz='UTC')
         if now>=end: st.rerun()
         last,oracle,flow,count=feed.snapshot(); tick=oracle if source.startswith('Chainlink') else last
-        a,b=st.columns(2)
+        col_a,col_b=st.columns(2); a=col_a.empty(); b=col_b.empty()
         seconds=(end-now).total_seconds(); b.metric('Time remaining',f'{int(seconds)//60}:{int(seconds)%60:02d}')
         if tick is None or not 0<=now.timestamp()-tick[0]<=15:
             a.metric('Reference price','Unavailable'); st.warning('Selected feed warming up or stale. No prediction. Check connection or explicitly choose proxy.'); return
         price=tick[1]; a.metric('Reference price',f'${price:,.2f}'); st.caption(f'Feed age: {now.timestamp()-tick[0]:.1f}s • 2-second dashboard refresh')
         st.write('60-second executed trade imbalance: '+(f'{flow:+.1%} ({count} trades)' if flow is not None else 'warming up / unavailable'))
         if not target: st.info('Enter the exact target to start predictions.'); return
-        try: df=candles(); c=df.close.astype(float)
+        try: df,candle_source=candles(); c=df.close.astype(float)
         except (requests.RequestException,ValueError,KeyError,TypeError) as e: st.error(f'Candle data unavailable: {e}'); return
         now=pd.Timestamp.now(tz='UTC'); seconds=(end-now).total_seconds()
         if seconds<=0: st.rerun()
-        if not 0<=now.timestamp()-tick[0]<=15: st.warning('Price became stale while loading candles.'); return
+        last,oracle,flow,count=feed.snapshot(); tick=oracle if source.startswith('Chainlink') else last
+        if tick is None or not 0<=now.timestamp()-tick[0]<=15: st.warning('Price became stale while loading candles.'); return
+        if now.timestamp()-df.index[-1].timestamp()>150: st.warning('Historical candles became stale.'); return
+        price=tick[1]; a.metric('Reference price',f'${price:,.2f}'); b.metric('Time remaining',f'{int(seconds)//60}:{int(seconds)%60:02d}')
+        st.caption('Historical candle source: '+candle_source)
         probs,eff,sigma,score,e9,e21=predict(c,price,target,seconds/60,flow)
         st.metric('Hybrid direction','UP' if probs['Hybrid']>=.5 else 'DOWN',f"UP model estimate {probs['Hybrid']:.1%}",delta_color='off')
         st.caption('Not calibrated odds. Adaptive weights are predefined heuristics, not learned.')
@@ -169,10 +200,10 @@ if __name__=='__main__':
         st.metric('Distance to target',f'${price-target:+,.2f}')
         if flow is None or abs(probs['Hybrid']-.5)<.1 or len({p>=.5 for p in probs.values()})>1: st.warning('Incomplete or mixed evidence; observation only.')
         if tracking:
-            try: record(hour.isoformat(),int(seconds//300),probs,target,source,now.isoformat())
+            try: record(hour.isoformat(),int(seconds//300),probs,target,source+' | '+candle_source,now.isoformat())
             except sqlite3.Error as e: st.warning(f'Logging unavailable: {e}')
-        chart=pd.DataFrame({'Coinbase close':c,'EMA 9':e9,'EMA 21':e21}).tail(120); st.line_chart(chart)
-        st.caption('Coinbase candles drive trend and volatility. Chainlink spot stream is not an exact reconstruction of settlement averages. Verify official target and result.')
+        chart=pd.DataFrame({'Historical close':c,'EMA 9':e9,'EMA 21':e21}).tail(120); st.line_chart(chart)
+        st.caption('Labeled historical exchange candles drive trend and volatility. Chainlink spot stream is not an exact reconstruction of settlement averages. Verify official target and result.')
     dashboard()
     with st.expander('Paper accuracy tracker'):
         try:
