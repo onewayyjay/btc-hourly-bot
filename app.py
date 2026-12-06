@@ -442,9 +442,151 @@ def record(hour,bucket,probs,target,source,now,extra=None):
 def history():
     with db() as con: return pd.read_sql_query('SELECT * FROM forecasts ORDER BY hour DESC,bucket,model',con)
 
+# V3.6: independent public-market radar; no order execution.
+from concurrent.futures import ThreadPoolExecutor
+
+def radar_slugs(start, n):
+    if n != 60: return [f'btc-updown-{n}m-{int(start.timestamp())}']
+    et=start.tz_convert('America/New_York'); prefix=f'bitcoin-up-or-down-{et.strftime("%B").lower()}-{et.day}'
+    hour=f'{et.hour%12 or 12}{"am" if et.hour<12 else "pm"}-et'
+    return [f'{prefix}-{et.year}-{hour}',f'{prefix}-{hour}',f'btc-updown-1h-{int(start.timestamp())}']
+
+def discover_market(start,n):
+    end=start+pd.Timedelta(minutes=n)
+    for slug in radar_slugs(start,n):
+        rows=get_json('https://gamma-api.polymarket.com/events',{'slug':slug})
+        for event in rows:
+            for m in event.get('markets',[]):
+                if m.get('closed') or not m.get('acceptingOrders') or not m.get('enableOrderBook'): continue
+                if abs((pd.Timestamp(m['endDate'])-end).total_seconds())>2: continue
+                labels=m['outcomes']; ids=m['clobTokenIds']
+                if isinstance(labels,str): labels=json.loads(labels)
+                if isinstance(ids,str): ids=json.loads(ids)
+                tokens=dict(zip([s.lower() for s in labels],ids))
+                if set(tokens)=={'up','down'} and len(set(tokens.values()))==2:
+                    return dict(slug=slug,tokens=tokens,end=end.timestamp())
+    raise ValueError('No matching active market found')
+
+def read_book(token):
+    d=get_json('https://clob.polymarket.com/book',{'token_id':token})
+    if str(d.get('asset_id'))!=str(token): raise ValueError('Wrong book token')
+    ts=float(d['timestamp'])/1000
+    if not 0<=time.time()-ts<=15: raise ValueError('Stale book timestamp')
+    bids=[(float(x['price']),float(x['size'])) for x in d['bids'] if float(x['size'])>0]
+    asks=[(float(x['price']),float(x['size'])) for x in d['asks'] if float(x['size'])>0]
+    if not bids or not asks: raise ValueError('One-sided book')
+    bid,bs=max(bids); ask,az=min(asks)
+    if not 0<bid<=ask<1 or not all(math.isfinite(x) for x in (bs,az)): raise ValueError('Invalid book')
+    return dict(bid=bid,ask=ask,bs=bs,az=az,ts=ts)
+
+class RadarFeed:
+    def __init__(self,feed):
+        self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}
+        for n in (5,15,60): threading.Thread(target=self.run,args=(n,),daemon=True).start()
+    def run(self,n):
+        market=None; hist=deque(maxlen=2400); retry=0
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            while True:
+                try:
+                    now=pd.Timestamp.now(tz='UTC'); start=now.floor(f'{n}min'); end=(start+pd.Timedelta(minutes=n)).timestamp()
+                    if market is None or market['end']!=end:
+                        market=None; hist.clear()
+                        with self.lock: self.rows.pop(n,None)
+                        market=discover_market(start,n)
+                    books=dict(zip(('up','down'),pool.map(read_book,[market['tokens']['up'],market['tokens']['down']])))
+                    last,oracle,_,_=self.feed.snapshot(); t=time.time()
+                    if t>=end: raise ValueError('Market rolled over')
+                    btc=last[1] if last and 0<=t-last[0]<=10 else None
+                    hist.append((t,btc,*[(books[s]['bid']+books[s]['ask'])/2 for s in ('up','down')]))
+                    with self.lock: self.rows[n]=(market,books,list(hist)); self.errors.pop(n,None)
+                    retry=0
+                except Exception as e:
+                    with self.lock: self.rows.pop(n,None); self.errors[n]=str(e)[:180]
+                    retry=min(retry+1,5)
+                time.sleep(2 if not retry else min(15,2**retry))
+    def get(self):
+        with self.lock: return self.rows.copy(),self.errors.copy()
+
+@st.cache_resource
+def radar_feed(): return RadarFeed(live_v35())
+
+def trend_stage(hist,n):
+    # Two time horizons, using only observations available at the evaluation time.
+    if not hist: return None
+    t,btc,u,d=hist[-1]; short,long={5:(10,30),15:(20,60),60:(30,120)}[n]
+    def prior(s):
+        return next((x for x in reversed(hist) if x[0]<=t-s and t-x[0]<=s+6),None)
+    a,b=prior(short),prior(long)
+    if not a or not b or any(x[1] is None for x in (a,b,hist[-1])): return None
+    fast=(btc/a[1]-1)*10000; slow=(btc/b[1]-1)*10000
+    sign=1 if fast>0 else -1; side='up' if sign>0 else 'down'; j=2 if sign>0 else 3
+    change=hist[-1][j]-a[j]; long_change=hist[-1][j]-b[j]
+    if abs(fast)<1 or change<.01: stage='Mixed / no confirmation'
+    elif sign*slow<0: stage='Emerging / countertrend'
+    elif change/short>long_change/long and change>=.02: stage='Accelerating'
+    elif long_change>=.02: stage='Established'
+    else: stage='Emerging'
+    return side,stage,fast,slow,change
+
+def radar_panel():
+    st.subheader('Trend Opportunity Radar · paper research')
+    st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
+    radar=radar_feed()
+    if 'radar_positions' not in st.session_state: st.session_state.radar_positions=[]
+    shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
+    fee=st.number_input('Assumed total round-trip fee per share ($)',min_value=0.,max_value=1.,value=.02,step=.01,format='%.3f')
+    low,high=st.slider('Low-price observation band (cents)',1,99,(20,50))
+    @st.fragment(run_every='2s')
+    def show():
+        rows,errors=radar.get(); now=time.time(); positions=st.session_state.radar_positions
+        for n in (5,15,60):
+            st.markdown(f'### {n if n<60 else 1}{"m" if n<60 else "h"} contract')
+            row=rows.get(n)
+            if not row: st.caption(errors.get(n,'Discovering market / warming up')); continue
+            m,books,hist=row
+            if now>=m['end'] or any(not 0<=now-b['ts']<=15 for b in books.values()): st.warning('Expired or stale quotes'); continue
+            st.caption(f"{m['slug']} • {int(m['end']-now)} seconds remaining")
+            trend=trend_stage(hist,n)
+            if trend:
+                side,stage,fast,slow,change=trend
+                st.write(f'{side.upper()} bias | {stage} | BTC short move {fast:+.1f} bps | contract midpoint move {change*100:+.1f}¢')
+                if low<=books[side]['ask']*100<=high and stage!='Mixed / no confirmation': st.info('Low-price observation band + directional confirmation (experimental).')
+            else: st.caption('Collecting uninterrupted trend history')
+            for s,b in books.items():
+                st.write(f"{s.upper()} bid {b['bid']*100:.1f}¢ | ask {b['ask']*100:.1f}¢ | spread {(b['ask']-b['bid'])*100:.1f}¢ | top size {b['az']:.1f} shares")
+                if st.button(f'Paper buy {s.upper()}',key=f'buy-{n}-{s}',disabled=b['az']<shares or m['end']-now<10):
+                    positions.append(dict(slug=m['slug'],n=n,side=s,entry=b['ask'],shares=shares,fee=fee,end=m['end'],status='Open',time=now))
+            if len(hist)>1:
+                chart=pd.DataFrame(hist,columns=['time','BTC','UP','DOWN']); chart['time']=pd.to_datetime(chart.time,unit='s',utc=True); st.line_chart(chart.set_index('time')[['UP','DOWN']]*100)
+        st.markdown('### Paper positions')
+        for i,p in enumerate(positions):
+            row=rows.get(p['n']); quote=None
+            if p['status']=='Open' and now>=p['end']: p['status']='Expired – unresolved'
+            if p['status']=='Open' and row and row[0]['slug']==p['slug']:
+                b=row[1][p['side']]
+                if 0<=now-b['ts']<=15: quote=b
+            label=f"{p['n']}m {p['side'].upper()} | {p['shares']:g} shares @ {p['entry']*100:.1f}¢ | {p['status']}"
+            st.write(label)
+            if quote:
+                pnl=(quote['bid']-p['entry']-p['fee'])*p['shares']; st.caption(f'Bid-marked net P/L ${pnl:+.2f} (assumed fees)')
+                if st.button('Paper exit',key=f'exit-{i}',disabled=quote['bs']<p['shares']): p.update(status='Closed',exit=quote['bid'],pnl=pnl)
+            elif p['status']=='Expired – unresolved':
+                outcome=st.selectbox('Verified official outcome', ['Unresolved','UP','DOWN'],key=f'resolve-{i}')
+                if st.button('Record settlement',key=f'settle-{i}',disabled=outcome=='Unresolved'):
+                    value=float(outcome.lower()==p['side']); p.update(status='Settled',exit=value,pnl=(value-p['entry']-p['fee'])*p['shares'])
+        if positions:
+            st.metric('Closed / settled paper net P/L',f"${sum(p.get('pnl',0) for p in positions):+.2f}")
+            st.download_button('Export paper trades CSV',pd.DataFrame(positions).to_csv(index=False),'radar_paper.csv','text/csv')
+        st.caption('Simulated fills at observed top-of-book only, no actual orders. Fees are manually assumed; latency, partial fills and slippage can worsen execution. Positions are session-only; export before closing.')
+    show()
+
+
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hourly Hybrid V3.5',page_icon='📈')
-    st.title('BTC Hourly Hybrid V3.5'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V3.6',page_icon='📈')
+    st.title('BTC Hybrid V3.6'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    radar_panel()
+    st.divider()
+    st.subheader('Original hourly settlement predictor')
     feed=live_v35(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
     st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
     source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
