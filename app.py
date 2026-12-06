@@ -269,7 +269,7 @@ class LiveV35:
         return last,oracle,flow,len(recent)
 
 @st.cache_resource
-def live_v43(): return LiveV35()
+def live_v431(): return LiveV35()
 
 def validate_candles(rows, now):
     df=pd.DataFrame(rows,columns=['time','low','high','open','close','volume'])
@@ -639,7 +639,7 @@ class AdaptiveFive(SustainedTrend):
 
 
 def sustained_features(hist, candles_data,n,now, adaptive=False):
-    fast,short,primary,broad,_=(5,30,150,300,10) if adaptive and n==5 else TREND_WINDOWS[n]
+    fast,short,primary,broad,_=(5,30,135,300,10) if adaptive and n==5 else TREND_WINDOWS[n]
     if not hist or not 0<=now-hist[-1][0]<=4: return None
     t,p=hist[-1]
     # Use only uninterrupted recent live samples; historical Coinbase closes seed
@@ -725,7 +725,7 @@ class OpeningFeed:
         return tick[1:] if tick and tick[0]==(60,int(start.timestamp())) else None
 
 @st.cache_resource
-def opening_feed_v43(): return OpeningFeed()
+def opening_feed_v431(): return OpeningFeed()
 
 def opening_forecast(price,sigma,seconds):
     if not all(math.isfinite(x) for x in (price,sigma,seconds)) or min(price,sigma,seconds)<=0: return None
@@ -791,7 +791,7 @@ class RadarFeed:
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed_v43(): return RadarFeed(live_v43())
+def radar_feed_v431(): return RadarFeed(live_v431())
 
 def trend_stage(hist,n,bias):
     if not bias or bias['side']=='NEUTRAL' or not hist: return None
@@ -827,7 +827,7 @@ def settlement_panel(radar,n,now,bias):
     start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min')
     end=start.timestamp()+60*n
     st.markdown('**Current-round settlement outlook**')
-    opening=opening_feed_v43(); auto,error=opening.get(n,start)
+    opening=opening_feed_v431(); auto,error=opening.get(n,start)
     manual=st.checkbox('Manual target override',key=f'manual42_{n}_{int(start.timestamp())}')
     if auto and not manual:
         target=auto[0]; st.metric('Automatic price to beat',f'${target:,.2f}'); st.caption(auto[1])
@@ -886,7 +886,7 @@ def next_settlement_forecast(price, sigma, lead, n, bias, extra):
     """
     if n not in (5,15,60) or not bias or not all(math.isfinite(x) for x in (price,sigma,lead)) or min(price,sigma,lead)<=0 or lead>60*n: return None
     sigma=max(sigma,.0001)
-    windows=(5,30,150,300) if n==5 else TREND_WINDOWS[n][:4]
+    windows=(5,30,135,300) if n==5 else TREND_WINDOWS[n][:4]
     # Scale each observed move by its own volatility horizon; shrink extrapolation.
     momentum=[float(np.clip(bias[k]/10000/(sigma*math.sqrt(w/60)),-2,2)) for k,w in zip(('fast','short','primary','broad'),windows)]
     m=float(np.dot(momentum,[.10,.25,.40,.25]))
@@ -932,7 +932,7 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
         tick=radar.feed.oracle; last=radar.feed.trades[-1] if radar.feed.trades else None
     source='Chainlink'; proxy=False
     if n==60:
-        tick=opening_feed_v43().hourly(start-pd.Timedelta(minutes=n)); source='Binance BTC/USDT snapshot (receipt age)'
+        tick=opening_feed_v431().hourly(start-pd.Timedelta(minutes=n)); source='Binance BTC/USDT snapshot (receipt age)'
     if not tick or not 0<=now-tick[0]<=3:
         if last and 0<=now-last[0]<=3:
             tick=last; proxy=True; source='Coinbase BTC/USD proxy'
@@ -952,13 +952,13 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
     st.caption(f"Experimental UP estimate {f['p_up']:.1%} • {lead:.0f}s to opening • {source} • volatility: {candle_source}. Not calibrated; ranges are not validated prediction intervals.")
     if proxy: st.warning('Proxy prices may differ from official settlement. Not an official target.')
     if 5<lead<=15:
-        trials=st.session_state.setdefault('next43_trials',{})
+        trials=st.session_state.setdefault('next431_trials',{})
         key=f'{n}:{int(start.timestamp())}'
         trials.setdefault(key,dict(f,market_minutes=n,start=start.isoformat(),end=start.timestamp()+60*n,lead=lead,source=source,proxy=proxy,trend=bias['side'],reference=tick[1],outcome='Unresolved',actual_open=None,actual_close=None))
 
 def next_trials_panel(now):
-    st.markdown('### Next-round settlement forecast trials (V4.3)')
-    trials=st.session_state.get('next43_trials',{})
+    st.markdown('### Next-round settlement forecast trials (V4.3.1)')
+    trials=st.session_state.get('next431_trials',{})
     for key,r in list(trials.items())[-30:]:
         if now<r['end']: continue
         with st.expander(f"{r['market_minutes']}m | {r['start']} | {r['direction']}"):
@@ -982,14 +982,14 @@ def next_trials_panel(now):
                     mae=sum(abs(r[pred]-r['actual_'+k]) for r in matched)/len(matched)
                     base=sum(abs(r['reference']-r['actual_'+k]) for r in matched)/len(matched)
                     st.caption(f'{label} {k} MAE ${mae:.2f} vs unchanged-price baseline ${base:.2f} ({len(matched)} rounds)')
-    if trials: st.download_button('Export next-round forecast CSV',pd.DataFrame(list(trials.values())).to_csv(index=False),'next_settlement_v43.csv','text/csv')
+    if trials: st.download_button('Export next-round forecast CSV',pd.DataFrame(list(trials.values())).to_csv(index=False),'next_settlement_v431.csv','text/csv')
     st.caption('One pre-opening forecast per round, captured 5–15 seconds before open while dashboard is active. Enter verified outcomes manually. Session storage only; export before closing.')
 
 
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
-    radar=radar_feed_v43()
+    radar=radar_feed_v431()
     if 'radar_positions' not in st.session_state: st.session_state.radar_positions=[]
     if 'trend_trials391' not in st.session_state: st.session_state.trend_trials391={}
     shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
@@ -1087,24 +1087,24 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V4.3',page_icon='📈')
-    st.title('BTC Hybrid V4.3'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V4.3.1',page_icon='📈')
+    st.title('BTC Hybrid V4.3.1'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly predictor · legacy research only')
     st.caption('This legacy section uses Chainlink/Coinbase, not Binance BTC/USDT. For automatic hourly targets use the radar above. Leave target at zero to disable.')
-    feed=live_v43(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
+    feed=live_v431(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
     st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
     source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
     target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
     tracking=st.checkbox('Enable paper prediction logging (shared app storage)',value=False)
     st.caption('One snapshot per model per 5-minute interval. Logs may disappear on cloud restart. Do not enter personal information.')
     config=(source,target,end.isoformat())
-    engine=st.session_state.get('event_engine_v43')
-    if engine is None or st.session_state.get('event_config_v43')!=config or not engine.thread.is_alive():
+    engine=st.session_state.get('event_engine_v431')
+    if engine is None or st.session_state.get('event_config_v431')!=config or not engine.thread.is_alive():
         if engine is not None: engine.stop()
         engine=EventEngine(feed,bg,source,target,end)
-        st.session_state['event_engine_v43']=engine; st.session_state['event_config_v43']=config
+        st.session_state['event_engine_v431']=engine; st.session_state['event_config_v431']=config
     @st.fragment(run_every='2s')
     def dashboard():
         now=pd.Timestamp.now(tz='UTC')
