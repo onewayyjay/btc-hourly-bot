@@ -479,10 +479,43 @@ def read_book(token):
     if not 0<bid<=ask<1 or not all(math.isfinite(x) for x in (bs,az)): raise ValueError('Invalid book')
     return dict(bid=bid,ask=ask,bs=bs,az=az,ts=ts)
 
+def next_round_bias(hist,n,now):
+    # Independent underlying-price observations; no expiring contract quotes.
+    short,long={5:(10,30),15:(20,60),60:(30,120)}[n]
+    if not hist or not 0<=now-hist[-1][0]<=4: return None
+    t,p=hist[-1]
+    def prior(w):
+        return next((x for x in reversed(hist) if w<=t-x[0]<=w+4),None)
+    a,b=prior(short),prior(long)
+    if not a or not b: return None
+    recent=[x for x in hist if x[0]>=b[0]]
+    if any(y[0]-x[0]>4 for x,y in zip(recent,recent[1:])): return None
+    fast=10000*(p/a[1]-1); slow=10000*(p/b[1]-1)
+    if fast>=1 and slow>=1: side='UP'
+    elif fast<=-1 and slow<=-1: side='DOWN'
+    else: side='MIXED'
+    return side,fast,slow
+
 class RadarFeed:
     def __init__(self,feed):
-        self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}
+        self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}; self.btc_history=deque(maxlen=600)
+        threading.Thread(target=self.sample_btc,daemon=True).start()
         for n in (5,15,60): threading.Thread(target=self.run,args=(n,),daemon=True).start()
+    def sample_btc(self):
+        while True:
+            try:
+                now=time.time()
+                with self.feed.lock:
+                    last=self.feed.trades[-1] if self.feed.trades else None
+                if last and 0<=now-last[0]<=4 and math.isfinite(last[1]) and last[1]>0:
+                    with self.lock:
+                        self.btc_history.append((now,last[1]))
+            except Exception:
+                pass
+            time.sleep(1)
+    def next_bias(self,n,now):
+        with self.lock: hist=list(self.btc_history)
+        return next_round_bias(hist,n,now)
     def run(self,n):
         market=None; hist=deque(maxlen=2400); retry=0
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -508,7 +541,7 @@ class RadarFeed:
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed(): return RadarFeed(live_v35())
+def radar_feed_v37(): return RadarFeed(live_v35())
 
 def trend_stage(hist,n):
     # Two time horizons, using only observations available at the evaluation time.
@@ -531,7 +564,7 @@ def trend_stage(hist,n):
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
-    radar=radar_feed()
+    radar=radar_feed_v37()
     if 'radar_positions' not in st.session_state: st.session_state.radar_positions=[]
     shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
     fee=st.number_input('Assumed total round-trip fee per share ($)',min_value=0.,max_value=1.,value=.02,step=.01,format='%.3f')
@@ -541,8 +574,17 @@ def radar_panel():
         rows,errors=radar.get(); now=time.time(); positions=st.session_state.radar_positions
         for n in (5,15,60):
             st.markdown(f'### {n if n<60 else 1}{"m" if n<60 else "h"} contract')
+            # Show the next-round outlook even when current books are one-sided or absent.
+            start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min')+pd.Timedelta(minutes=n)
+            bias=radar.next_bias(n,now)
+            st.caption('Next round starts '+start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET'))
+            if bias:
+                side,fast,slow=bias
+                st.metric('Next-round directional outlook',side)
+                st.caption(f'Coinbase BTC momentum: {fast:+.1f} / {slow:+.1f} bps (short / long). Experimental continuation heuristic, not calibrated settlement odds.')
+            else: st.caption('Next-round outlook: warming up or stale underlying BTC data')
             row=rows.get(n)
-            if not row: st.caption(errors.get(n,'Discovering market / warming up')); continue
+            if not row: st.caption("Current contract: "+errors.get(n,'Discovering market / warming up')); continue
             m,books,hist=row
             if now>=m['end'] or any(not 0<=now-b['ts']<=15 for b in books.values()): st.warning('Expired or stale quotes'); continue
             st.caption(f"{m['slug']} • {int(m['end']-now)} seconds remaining")
@@ -582,8 +624,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V3.6',page_icon='📈')
-    st.title('BTC Hybrid V3.6'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V3.7',page_icon='📈')
+    st.title('BTC Hybrid V3.7'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly settlement predictor')
