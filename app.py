@@ -62,7 +62,54 @@ def liquidity_sweep(trades, now):
         out['sweep_signal']=-1; out['sweep_confirmed']=int(imbalance<-.10)
     return out
 
-class LiveV33:
+def pressure_intelligence(trades, now, started):
+    """Executed taker pressure, using exchange event times and BTC volume."""
+    out={}
+    if not started or not trades or not 0 <= now-trades[-1][0] <= 3: return out
+    windows=(1,5,15,30,60,300)
+    buys=[0.]*6; sells=[0.]*6; counts=[0]*6; first=[None]*6; last=[None]*6
+    previous_buy=previous_sell=0.
+    for t,p,q,side in trades:
+        age=now-t
+        if age<0 or age>300: continue
+        if 5<age<=10:
+            if side==1: previous_buy+=q
+            else: previous_sell+=q
+        for i,n in enumerate(windows):
+            if age<=n:
+                if side==1: buys[i]+=q
+                else: sells[i]+=q
+                counts[i]+=1
+                if first[i] is None: first[i]=p
+                last[i]=p
+    for i,n in enumerate(windows):
+        total=buys[i]+sells[i]
+        if now-started<n or trades[0][0]>now-n or counts[i]<2 or total<=0: continue
+        out[f'pressure_buy_{n}']=buys[i]; out[f'pressure_sell_{n}']=sells[i]
+        out[f'pressure_ratio_{n}']=(buys[i]-sells[i])/total
+        out[f'pressure_count_{n}']=counts[i]
+        out[f'pressure_move_{n}']=math.log(last[i]/first[i])*10000
+    prev=previous_buy+previous_sell
+    if prev>0 and now-started>=10 and trades[0][0]<=now-10 and 'pressure_ratio_5' in out:
+        old=(previous_buy-previous_sell)/prev
+        out['pressure_acceleration']=out['pressure_ratio_5']-old
+        out['pressure_reversal']=int(abs(old)>=.3 and abs(out['pressure_ratio_5'])>=.3 and old*out['pressure_ratio_5']<0)
+    if all(f'pressure_ratio_{n}' in out for n in (5,15,30,60)) and out['pressure_count_30']>=10 and out['pressure_count_60']>=20:
+        a,b,c,d=[out[f'pressure_ratio_{n}'] for n in (5,15,30,60)]
+        move=out['pressure_move_30']; volume=out['pressure_buy_30']+out['pressure_sell_30']
+        # A price/flow mismatch is an absorption candidate, not proof of hidden liquidity.
+        absorption=abs(c)>=.45 and abs(move)<=1 and volume>=.1
+        divergence=abs(c)>=.3 and abs(move)>=1 and c*move<0
+        exhaustion=abs(d)>=.35 and abs(a)<.15
+        out.update(pressure_absorption=int(absorption),pressure_divergence=int(divergence),pressure_exhaustion=int(exhaustion))
+        signal=.15*a+.20*b+.35*c+.30*d
+        # Avoid chasing flow when price fails to confirm; do not assume a reversal.
+        if absorption or divergence: signal=0.
+        elif exhaustion or out.get('pressure_reversal'): signal*=.5
+        out['pressure_signal']=float(np.clip(signal,-1,1))
+    return out
+
+class LiveV34:
     def __init__(self):
         self.changed=threading.Condition(); self.revision=0
         self.lock=threading.Lock(); self.trades=deque(maxlen=30000); self.oracle=None; self.connected_since=0; self.bids={}; self.asks={}; self.book_time=0; self.book_ready=False
@@ -145,6 +192,7 @@ class LiveV33:
                         out[f'flow_{n}']=out[f'cvd_{n}']/volume
         if started and now-started>=330:
             out.update(liquidity_sweep(trades,now))
+        out.update(pressure_intelligence(trades,now,started))
         return out
     def snapshot(self):
         now=time.time()
@@ -158,7 +206,7 @@ class LiveV33:
         return last,oracle,flow,len(recent)
 
 @st.cache_resource
-def live_v33(): return LiveV33()
+def live_v34(): return LiveV34()
 
 def validate_candles(rows, now):
     df=pd.DataFrame(rows,columns=['time','low','high','open','close','volume'])
@@ -196,7 +244,7 @@ def candles():
     except (requests.RequestException,ValueError,TypeError,KeyError,StopIteration,IndexError) as e: errors.append(f'Kraken: {e}')
     raise ValueError(' | '.join(errors))
 
-class BackgroundV33:
+class BackgroundV34:
     def __init__(self):
         self.lock=threading.Lock(); self.data={}; self.errors={}
         for key,fn,interval in [('candles',candles,20),('kraken',kraken_spot,3),('futures',futures,30)]:
@@ -230,7 +278,7 @@ def futures():
     return {k:float(x[k]) for k in ('openInterest','fundingRate','markPrice') if x.get(k) is not None and math.isfinite(float(x[k]))}
 
 @st.cache_resource
-def background_v33(): return BackgroundV33()
+def background_v34(): return BackgroundV34()
 
 def enhanced(c,df,price,target,minutes,flow,extra):
     probs,eff,sigma,score,e9,e21=predict(c,price,target,minutes,flow)
@@ -254,6 +302,13 @@ def enhanced(c,df,price,target,minutes,flow,extra):
         p=probability(price,target,minutes,sigma,.15*sigma*signal*min(2,minutes)/minutes)
         probs['Liquidity sweep']=p
         probs['Hybrid']=.95*probs['Hybrid']+.05*p
+    probs['V3.3 baseline']=probs['Hybrid']
+    if 'pressure_signal' in extra:
+        signal=extra['pressure_signal']
+        p=probability(price,target,minutes,sigma,.20*sigma*signal*min(2,minutes)/minutes)
+        probs['Pressure intelligence']=p
+        if abs(signal)>=.15:
+            probs['Hybrid']=.95*probs['Hybrid']+.05*p
     return probs,eff,sigma,score,e9,e21
 
 def probability(price,target,minutes,sigma,drift=0):
@@ -327,7 +382,7 @@ class EventEngine:
         probs,eff,sigma,score,e9,e21=enhanced(c,df,price,self.target,seconds/60,flow,extra)
         return dict(now=now,seconds=seconds,tick=tick,price=price,flow=flow,count=count,c=c,candle_source=candle_source,extra=extra,spot=spot,spot_error=spot_error,fut=fut,fut_error=fut_error,probs=probs,eff=eff,sigma=sigma,score=score,e9=e9,e21=e21,ms=(time.perf_counter()-started)*1000,completed=time.time())
 
-DB=os.environ.get('BTC_PAPER_DB','btc_paper_v33.sqlite')
+DB=os.environ.get('BTC_PAPER_DB','btc_paper_v34.sqlite')
 def db():
     con=sqlite3.connect(DB,timeout=10)
     con.execute('CREATE TABLE IF NOT EXISTS forecasts (hour TEXT, bucket INTEGER, model TEXT, p REAL, target REAL, source TEXT, recorded TEXT, outcome INTEGER, PRIMARY KEY(hour,bucket,model,source))')
@@ -343,20 +398,20 @@ def history():
     with db() as con: return pd.read_sql_query('SELECT * FROM forecasts ORDER BY hour DESC,bucket,model',con)
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hourly Hybrid V3.3',page_icon='📈')
-    st.title('BTC Hourly Hybrid V3.3'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
-    feed=live_v33(); bg=background_v33(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
+    st.set_page_config(page_title='BTC Hourly Hybrid V3.4',page_icon='📈')
+    st.title('BTC Hourly Hybrid V3.4'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    feed=live_v34(); bg=background_v34(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
     st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
     source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
     target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
     tracking=st.checkbox('Enable paper prediction logging (shared app storage)',value=False)
     st.caption('One snapshot per model per 5-minute interval. Logs may disappear on cloud restart. Do not enter personal information.')
     config=(source,target,end.isoformat())
-    engine=st.session_state.get('event_engine_v33')
-    if engine is None or st.session_state.get('event_config_v33')!=config or not engine.thread.is_alive():
+    engine=st.session_state.get('event_engine_v34')
+    if engine is None or st.session_state.get('event_config_v34')!=config or not engine.thread.is_alive():
         if engine is not None: engine.stop()
         engine=EventEngine(feed,bg,source,target,end)
-        st.session_state['event_engine_v33']=engine; st.session_state['event_config_v33']=config
+        st.session_state['event_engine_v34']=engine; st.session_state['event_config_v34']=config
     @st.fragment(run_every='2s')
     def dashboard():
         now=pd.Timestamp.now(tz='UTC')
@@ -396,8 +451,25 @@ if __name__=='__main__':
                 st.write('Bullish low sweep / reclaim' if signal>0 else 'Bearish high sweep / rejection' if signal<0 else 'No recent confirmed price-pattern sweep')
                 if signal: st.caption('Trade-flow confirmation: '+('Yes' if extra.get('sweep_confirmed') else 'No'))
             st.caption('Coinbase price-pattern proxy; cannot observe hidden stops or prove liquidations. Experimental thresholds.')
+        with st.expander('Pressure intelligence engine',expanded=True):
+            rows=[]
+            for n in (1,5,15,30,60,300):
+                key=f'pressure_ratio_{n}'
+                if key in extra:
+                    ratio=extra[key]
+                    rows.append({'Window':f'{n}s','Buy BTC':round(extra[f'pressure_buy_{n}'],4),'Sell BTC':round(extra[f'pressure_sell_{n}'],4),'Buy share':f'{(ratio+1)/2:.1%}','Trades':extra[f'pressure_count_{n}']})
+                else: rows.append({'Window':f'{n}s','Buy share':'Warming up / unavailable'})
+            st.dataframe(pd.DataFrame(rows).fillna(''),hide_index=True)
+            if 'pressure_acceleration' in extra: st.metric('5s pressure acceleration',f"{extra['pressure_acceleration']:+.2f}")
+            if 'pressure_signal' in extra:
+                signal=extra['pressure_signal']
+                st.metric('Pressure signal','Bullish' if signal>=.15 else 'Bearish' if signal<=-.15 else 'Neutral / mixed',f'{signal:+.2f}',delta_color='off')
+                flags=[name for key,name in [('pressure_absorption','Possible absorption'),('pressure_divergence','Price/flow divergence'),('pressure_exhaustion','Possible exhaustion'),('pressure_reversal','Pressure reversal')] if extra.get(key)]
+                st.write(' | '.join(flags) if flags else 'No flagged pressure pattern')
+            else: st.caption('Waiting for at least 60 seconds of retained trade history and sufficient trades.')
+            st.caption('Coinbase executed taker volume only. Experimental thresholds; absorption and exhaustion are proxies. Pressure has at most 5% hybrid weight; neutral signals do not alter the baseline.')
         st.metric('Hybrid direction','UP' if probs['Hybrid']>=.5 else 'DOWN',f"UP model estimate {probs['Hybrid']:.1%}",delta_color='off')
-        st.caption('Not calibrated odds. V3.3 adds a 5% experimental sweep-model blend only when trade flow confirms; V3.2 baseline is retained. Weights are not trained.')
+        st.caption('Not calibrated odds. V3.4 adds an experimental 5% pressure blend when directional; V3.3 sweep logic and baseline are retained. Weights are not trained.')
         st.write(f"Regime: {'Trending' if eff>=.30 else 'Mixed / choppy'} | Momentum votes {score:+d}/6 | Volatility {sigma:.3%}/min")
         st.dataframe(pd.DataFrame([{'Model':k,'Direction':'UP' if p>=.5 else 'DOWN','UP estimate':f'{p:.1%}'} for k,p in probs.items()]),hide_index=True)
         st.metric('Distance to target',f'${price-target:+,.2f}')
