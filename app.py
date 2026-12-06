@@ -113,8 +113,9 @@ class LiveV35:
     def __init__(self):
         self.changed=threading.Condition(); self.revision=0
         self.lock=threading.Lock(); self.trades=deque(maxlen=30000); self.oracle=None; self.connected_since=0; self.bids={}; self.asks={}; self.book_time=0; self.book_ready=False
-        for kind in ('coinbase','oracle'):
-            threading.Thread(target=self.loop,args=(kind,),daemon=True).start()
+        self.oracle_status='Connecting'; self.oracle_reconnects=0
+        threading.Thread(target=self.loop,args=('coinbase',),daemon=True).start()
+        threading.Thread(target=self.oracle_loop,daemon=True).start()
     def notify(self):
         with self.changed:
             self.revision+=1; self.changed.notify_all()
@@ -170,6 +171,68 @@ class LiveV35:
                         with self.lock: self.book_ready=False; self.connected_since=0
             except Exception: pass
             time.sleep(3)
+    def oracle_loop(self):
+        keys=[os.environ.get(k,'') for k in ('POLY_CLOB_API_KEY','POLY_CLOB_SECRET','POLY_CLOB_PASSPHRASE','CHAINLINK_API_KEY')]
+        modern=all(keys)
+        mode='PolyBolt' if modern else 'Legacy RTDS (new feed credentials not configured)'
+        url='wss://ws-live-v2.polymarket.com/ws' if modern else 'wss://ws-live-data.polymarket.com'
+        def status(msg):
+            with self.lock: self.oracle_status=mode+' | '+msg
+        while True:
+            stop=threading.Event(); opened_at=[time.monotonic()]; advanced=[opened_at[0]]
+            with self.lock: self.oracle=None; self.oracle_reconnects+=1
+            status('Connecting')
+            def opened(ws):
+                opened_at[0]=advanced[0]=time.monotonic()
+                status('Authenticating' if modern else 'Subscribed / awaiting price')
+                if modern:
+                    ws.send(json.dumps({'op':'auth','rid':'a1','auth':dict(zip(('apiKey','secret','passphrase'),keys[:3])),'chainlink_api_key':keys[3]}))
+                else:
+                    ws.send(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':json.dumps({'symbol':'btc/usd'})}]}))
+            def message(ws,raw):
+                try:
+                    d=json.loads(raw)
+                    if not isinstance(d,dict): return
+                    if modern and (d.get('op')=='authed' or d.get('type')=='authed'):
+                        ws.send(json.dumps({'op':'subscribe','rid':'s1','subscriptions':[{'channel':'price.crypto','filter':{'symbol':'btcusd','provider':'chainlink'}}]})); status('Subscribed / awaiting price'); return
+                    if modern:
+                        if d.get('channel')!='price.crypto': return
+                        v=d['payload']
+                        if v.get('source')!='chainlink' or v.get('symbol')!='btcusd': return
+                    else:
+                        if d.get('topic')!='crypto_prices_chainlink': return
+                        v=d['payload']
+                        if v.get('symbol','').lower()!='btc/usd': return
+                    points=v.get('data') if isinstance(v.get('data'),list) else [v]
+                    for point in points:
+                        t=float(point['timestamp'])/1000; p=float(point.get('full_accuracy_value',point.get('value')))
+                        if not math.isfinite(p) or p<=0 or not 0<=time.time()-t<=15: continue
+                        with self.lock:
+                            if self.oracle is not None and t<=self.oracle[0]: continue
+                            self.oracle=(t,p)
+                        advanced[0]=time.monotonic(); status('Receiving fresh price updates'); self.notify()
+                except (ValueError,TypeError,KeyError,AttributeError): return
+            def error(ws,e): status('Connection error: '+type(e).__name__)
+            ws=websocket.WebSocketApp(url,on_open=opened,on_message=message,on_error=error)
+            def watchdog():
+                last_ping=0.
+                while not stop.wait(1):
+                    elapsed=time.monotonic()-advanced[0]
+                    if elapsed>20:
+                        status('No advancing fresh prices for 20s; reconnecting'); ws.close(); return
+                    if not modern and time.monotonic()-last_ping>=5:
+                        try:
+                            if ws.sock and ws.sock.connected: ws.send('PING'); last_ping=time.monotonic()
+                        except Exception: ws.close(); return
+            threading.Thread(target=watchdog,daemon=True).start()
+            try: ws.run_forever(ping_interval=20,ping_timeout=10)
+            except Exception as e: status('Connection error: '+type(e).__name__)
+            finally:
+                stop.set()
+                with self.lock: self.oracle=None
+                self.notify()
+            time.sleep(3)
+
     def extras(self):
         now=time.time()
         with self.lock:
@@ -206,7 +269,7 @@ class LiveV35:
         return last,oracle,flow,len(recent)
 
 @st.cache_resource
-def live_v35(): return LiveV35()
+def live_v41(): return LiveV35()
 
 def validate_candles(rows, now):
     df=pd.DataFrame(rows,columns=['time','low','high','open','close','volume'])
@@ -669,7 +732,7 @@ class RadarFeed:
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed_v4(): return RadarFeed(live_v35())
+def radar_feed_v41(): return RadarFeed(live_v41())
 
 def trend_stage(hist,n,bias):
     if not bias or bias['side']=='NEUTRAL' or not hist: return None
@@ -683,9 +746,9 @@ def trend_stage(hist,n,bias):
     else: stage='Trend maintained / contract unconfirmed'
     return side,stage,bias['fast'],bias['primary'],change
 
-def settlement_read(price, target, remaining, age, sigma, bias):
+def settlement_read(price, target, remaining, age, sigma, bias, max_age=3):
     """Current-round experimental estimate; no extrapolation of an unknown next target."""
-    if not all(math.isfinite(x) for x in (price,target,remaining,age,sigma)) or min(price,target,remaining,sigma)<=0 or not 0<=age<=3:
+    if not all(math.isfinite(x) for x in (price,target,remaining,age,sigma)) or min(price,target,remaining,sigma)<=0 or not 0<=age<=max_age:
         return None
     # Zero-drift baseline; conservative time floor covers feed age and sampling uncertainty.
     effective=max(remaining, 5)+age
@@ -706,11 +769,26 @@ def settlement_panel(radar,n,now,bias):
     end=start.timestamp()+60*n
     st.markdown('**Current-round settlement outlook**')
     target=st.number_input(f'Official price to beat · {n}m',min_value=0.,value=0.,step=.01,format='%.2f',key=f'settle_target_{n}_{int(start.timestamp())}')
-    with radar.feed.lock: oracle=radar.feed.oracle
+    with radar.feed.lock:
+        oracle=radar.feed.oracle; last=radar.feed.trades[-1] if radar.feed.trades else None
+        status=radar.feed.oracle_status; reconnects=radar.feed.oracle_reconnects
+    now=time.time(); remaining=end-now
+    max_age=3 if remaining<=30 else 8
+    st.caption(f'Chainlink: {status} • connection attempts: {reconnects} • freshness limit: {max_age}s')
+    if oracle and last and 0<=now-oracle[0]<=max_age and 0<=now-last[0]<=3:
+        st.caption(f'Coinbase minus Chainlink: ${last[1]-oracle[1]:+,.2f} (asynchronous quotes)')
+    allow_proxy=st.checkbox('Allow Coinbase proxy for paper research',value=False,key=f'proxy41_{n}')
     if not target:
         st.caption('Enter this round’s exact official target. Resets each round.'); return
-    if not oracle or not 0<=now-oracle[0]<=3:
-        st.warning('Fresh Chainlink reference unavailable; no settlement estimate.'); return
+    proxy=False
+    if not oracle or not 0<=now-oracle[0]<=max_age:
+        if allow_proxy and remaining>30 and last and 0<=now-last[0]<=3:
+            oracle=last; proxy=True; max_age=3
+            st.warning('Coinbase proxy only — not the official reference. Disabled in final 30 seconds; excluded from settlement accuracy trials.')
+        else:
+            st.warning('Fresh Chainlink reference unavailable; no settlement estimate.'); return
+    else:
+        st.caption('Reference: Chainlink spot (verify actual settlement rules).')
     data,_=radar.bg.get('candles',90)
     if data is None:
         st.caption('Waiting for historical volatility.'); return
@@ -718,23 +796,23 @@ def settlement_panel(radar,n,now,bias):
     r=np.log(df.close).diff().dropna()
     if len(r)<30: return
     sigma=max(float(r.tail(30).std()),float(r.tail(120).std()))
-    result=settlement_read(oracle[1],target,end-now,now-oracle[0],sigma,bias)
+    result=settlement_read(oracle[1],target,end-now,now-oracle[0],sigma,bias,max_age=max_age)
     if result is None:
         st.caption('Settlement inputs unavailable or invalid.'); return
     st.metric('Current round direction',result['side'] if abs(result['z'])>=1 else 'NEUTRAL / close to target')
-    st.write(result['health'])
+    st.write('Proxy research only' if proxy else result['health'])
     st.caption(f"Reference ${oracle[1]:,.2f} • target gap ${result['delta']:+,.2f} • {max(0,int(end-now))}s remaining • feed age {now-oracle[0]:.1f}s")
     st.caption(f"Experimental zero-drift UP estimate {result['p']:.1%} • cushion {result['z']:+.2f} volatility units • volatility source {source}. Not calibrated; verify official market rules and feed.")
     # One fixed lead-time sample per round, independent of next-round trials.
-    if 5<end-now<=15:
-        trials=st.session_state.setdefault('settlement_v4_trials',{})
+    if not proxy and 5<end-now<=15:
+        trials=st.session_state.setdefault('settlement_v41_trials',{})
         key=f'{n}:{int(start.timestamp())}'
         trials.setdefault(key,dict(market_minutes=n,start=start.isoformat(),end=end,lead=end-now,target=target,reference=oracle[1],p_up=result['p'],direction=result['side'] if abs(result['z'])>=1 else 'NEUTRAL',trend=bias['side'] if bias else 'Unavailable',health=result['health'],outcome='Unresolved'))
 
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
-    radar=radar_feed_v4()
+    radar=radar_feed_v41()
     if 'radar_positions' not in st.session_state: st.session_state.radar_positions=[]
     if 'trend_trials391' not in st.session_state: st.session_state.trend_trials391={}
     shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
@@ -781,7 +859,7 @@ def radar_panel():
             if len(hist)>1:
                 chart=pd.DataFrame(hist,columns=['time','BTC','UP','DOWN']); chart['time']=pd.to_datetime(chart.time,unit='s',utc=True); st.line_chart(chart.set_index('time')[['UP','DOWN']]*100)
         st.markdown('### Current-round settlement trials')
-        trials4=st.session_state.get('settlement_v4_trials',{})
+        trials4=st.session_state.get('settlement_v41_trials',{})
         for key,r in list(trials4.items())[-20:]:
             if now>=r['end']:
                 r['outcome']=st.selectbox(f"{r['market_minutes']}m | {r['start']} | {r['direction']}",['Unresolved','UP','DOWN'],index=['Unresolved','UP','DOWN'].index(r['outcome']),key='settle4'+key)
@@ -790,7 +868,7 @@ def radar_panel():
             for n4 in (5,15,60):
                 rr=[r for r in resolved if r['market_minutes']==n4]; directional=[r for r in rr if r['direction']!='NEUTRAL']
                 if rr: st.caption(f"{n4}m: {sum(r['direction']==r['outcome'] for r in directional)}/{len(directional)} directional correct; {len(rr)-len(directional)} neutral; Brier {sum((r['p_up']-int(r['outcome']=='UP'))**2 for r in rr)/len(rr):.3f}")
-            st.download_button('Export current-round trials CSV',pd.DataFrame(list(trials4.values())).to_csv(index=False),'settlement_v4.csv','text/csv')
+            st.download_button('Export current-round trials CSV',pd.DataFrame(list(trials4.values())).to_csv(index=False),'settlement_v41.csv','text/csv')
         st.caption('One snapshot 5–15 seconds before close, while dashboard is active. Enter official outcomes manually; session storage only.')
         st.markdown('### Paired 5-minute next-round trials')
         trials=st.session_state.trend_trials391
@@ -827,23 +905,23 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V4.0',page_icon='📈')
-    st.title('BTC Hybrid V4.0'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V4.1',page_icon='📈')
+    st.title('BTC Hybrid V4.1'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly settlement predictor')
-    feed=live_v35(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
+    feed=live_v41(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
     st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
     source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
     target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
     tracking=st.checkbox('Enable paper prediction logging (shared app storage)',value=False)
     st.caption('One snapshot per model per 5-minute interval. Logs may disappear on cloud restart. Do not enter personal information.')
     config=(source,target,end.isoformat())
-    engine=st.session_state.get('event_engine_v35')
-    if engine is None or st.session_state.get('event_config_v35')!=config or not engine.thread.is_alive():
+    engine=st.session_state.get('event_engine_v41')
+    if engine is None or st.session_state.get('event_config_v41')!=config or not engine.thread.is_alive():
         if engine is not None: engine.stop()
         engine=EventEngine(feed,bg,source,target,end)
-        st.session_state['event_engine_v35']=engine; st.session_state['event_config_v35']=config
+        st.session_state['event_engine_v41']=engine; st.session_state['event_config_v41']=config
     @st.fragment(run_every='2s')
     def dashboard():
         now=pd.Timestamp.now(tz='UTC')
