@@ -574,7 +574,7 @@ class AdaptiveFive(SustainedTrend):
 
 
 def sustained_features(hist, candles_data,n,now, adaptive=False):
-    fast,short,primary,broad,_=(5,30,120,300,10) if adaptive and n==5 else TREND_WINDOWS[n]
+    fast,short,primary,broad,_=(5,30,165,300,10) if adaptive and n==5 else TREND_WINDOWS[n]
     if not hist or not 0<=now-hist[-1][0]<=4: return None
     t,p=hist[-1]
     # Use only uninterrupted recent live samples; historical Coinbase closes seed
@@ -667,7 +667,7 @@ class RadarFeed:
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed_v39(): return RadarFeed(live_v35())
+def radar_feed_v391(): return RadarFeed(live_v35())
 
 def trend_stage(hist,n,bias):
     if not bias or bias['side']=='NEUTRAL' or not hist: return None
@@ -684,9 +684,9 @@ def trend_stage(hist,n,bias):
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
-    radar=radar_feed_v39()
+    radar=radar_feed_v391()
     if 'radar_positions' not in st.session_state: st.session_state.radar_positions=[]
-    if 'trend_trials39' not in st.session_state: st.session_state.trend_trials39={}
+    if 'trend_trials391' not in st.session_state: st.session_state.trend_trials391={}
     shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
     fee=st.number_input('Assumed total round-trip fee per share ($)',min_value=0.,max_value=1.,value=.02,step=.01,format='%.3f')
     low,high=st.slider('Low-price observation band (cents)',1,99,(20,50))
@@ -704,7 +704,7 @@ def radar_panel():
                 st.write(bias['label'])
                 if n==5 and 5<start.timestamp()-now<=15 and bias.get('baseline') is not None:
                     key=str(start)
-                    st.session_state.trend_trials39.setdefault(key,dict(round=key,lead_seconds=start.timestamp()-now,v38=bias['baseline'],v39=bias['side'],health=bias['health'],outcome='Unresolved'))
+                    st.session_state.trend_trials391.setdefault(key,dict(round=key,lead_seconds=start.timestamp()-now,v38=bias['baseline'],v39=bias['side'],health=bias['health'],outcome='Unresolved'))
                 st.caption(f"Immediate {bias['fast']:+.1f} | short {bias['short']:+.1f} | primary {bias['primary']:+.1f} | broader {bias['broad']:+.1f} bps")
                 st.caption(f"Trend age {int(bias['duration'])}s • agreement score {bias['score']:+.2f} (not probability) • direction flips {bias['flips']} • state changes {bias['changes']}")
                 st.caption('Completed-candle structure: '+({1:'Higher highs/lows',-1:'Lower highs/lows',0:'Mixed / unavailable'}[bias['structure']]))
@@ -730,7 +730,7 @@ def radar_panel():
             if len(hist)>1:
                 chart=pd.DataFrame(hist,columns=['time','BTC','UP','DOWN']); chart['time']=pd.to_datetime(chart.time,unit='s',utc=True); st.line_chart(chart.set_index('time')[['UP','DOWN']]*100)
         st.markdown('### Paired 5-minute next-round trials')
-        trials=st.session_state.trend_trials39
+        trials=st.session_state.trend_trials391
         for key,r in list(trials.items())[-20:]:
             if now>=pd.Timestamp(key).timestamp()+300:
                 r['outcome']=st.selectbox(f"{key} | V3.8 {r['v38']} / V3.9 {r['v39']}",['Unresolved','UP','DOWN'],index=['Unresolved','UP','DOWN'].index(r['outcome']),key='trial39'+key)
@@ -738,7 +738,7 @@ def radar_panel():
             resolved=[r for r in trials.values() if r['outcome']!='Unresolved']; directional=[r for r in resolved if r[model]!='NEUTRAL']
             correct=sum(r[model]==r['outcome'] for r in directional)
             st.caption(f"{model}: {correct}/{len(directional)} directional correct; {len(resolved)-len(directional)} neutral; {len(resolved)} resolved")
-        if trials: st.download_button('Export paired trials CSV',pd.DataFrame(list(trials.values())).to_csv(index=False),'trend_trials_v39.csv','text/csv')
+        if trials: st.download_button('Export paired trials CSV',pd.DataFrame(list(trials.values())).to_csv(index=False),'trend_trials_v391.csv','text/csv')
         st.caption('One snapshot per next round, 5–15 seconds before opening, when dashboard is active. Manually verify outcomes; session-only storage.')
         st.markdown('### Paper positions')
         for i,p in enumerate(positions):
@@ -764,8 +764,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V3.9',page_icon='📈')
-    st.title('BTC Hybrid V3.9'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V3.9.1',page_icon='📈')
+    st.title('BTC Hybrid V3.9.1'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly settlement predictor')
