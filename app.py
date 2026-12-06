@@ -269,7 +269,7 @@ class LiveV35:
         return last,oracle,flow,len(recent)
 
 @st.cache_resource
-def live_v41(): return LiveV35()
+def live_v42(): return LiveV35()
 
 def validate_candles(rows, now):
     df=pd.DataFrame(rows,columns=['time','low','high','open','close','volume'])
@@ -673,6 +673,65 @@ def sustained_features(hist, candles_data,n,now, adaptive=False):
             elif b.high.max()<a.high.max() and b.low.min()<a.low.min(): structure=-1
     return moves,structure
 
+def opening_target(start,n):
+    end=start+pd.Timedelta(minutes=n)
+    if n==60:
+        rows=get_json('https://api.binance.com/api/v3/klines',dict(symbol='BTCUSDT',interval='1h',startTime=int(start.timestamp()*1000),limit=1))
+        if not rows or int(rows[0][0])!=int(start.timestamp()*1000): raise ValueError('Wrong hourly candle')
+        value=float(rows[0][1]); source='Binance BTC/USDT candle open (verify market rules)'
+    else:
+        slug=radar_slugs(start,n)[0]
+        rows=get_json('https://gamma-api.polymarket.com/events',{'slug':slug})
+        event=next((e for e in rows if e.get('slug')==slug and any(abs((pd.Timestamp(m['endDate'])-end).total_seconds())<=2 for m in e.get('markets',[]) if m.get('endDate'))),None)
+        if event is None: raise ValueError('Matching market unavailable')
+        raw=(event.get('eventMetadata') or {}).get('priceToBeat')
+        source='Polymarket event metadata'
+        if raw is None:
+            data=get_json('https://polymarket.com/api/crypto/crypto-price',dict(symbol='BTC',eventStartTime=start.strftime('%Y-%m-%dT%H:%M:%SZ'),endDate=end.strftime('%Y-%m-%dT%H:%M:%SZ'),variant={5:'fiveminute',15:'fifteenminute'}[n]))
+            raw=data.get('openPrice'); source='Polymarket website opening price (experimental endpoint)'
+        value=float(raw)
+    if not math.isfinite(value) or value<=0: raise ValueError('Invalid opening price')
+    return value,source
+
+class OpeningFeed:
+    def __init__(self):
+        self.lock=threading.Lock(); self.values={}; self.errors={}; self.hour_tick=None
+        for n in (5,15,60): threading.Thread(target=self.run,args=(n,),daemon=True).start()
+    def run(self,n):
+        while True:
+            start=pd.Timestamp.now(tz='UTC').floor(f'{n}min'); key=(n,int(start.timestamp()))
+            with self.lock: exists=key in self.values
+            if not exists:
+                try:
+                    value=opening_target(start,n)
+                    with self.lock:
+                        self.values[key]=value; self.errors.pop(n,None)
+                        self.values={k:v for k,v in self.values.items() if k[1]>=time.time()-7200}
+                except Exception as e:
+                    with self.lock: self.errors[n]=str(e)[:140]
+            if n==60:
+                try:
+                    rows=get_json('https://api.binance.com/api/v3/klines',dict(symbol='BTCUSDT',interval='1h',startTime=int(start.timestamp()*1000),limit=1))
+                    if rows and int(rows[0][0])==int(start.timestamp()*1000):
+                        price=float(rows[0][4]); stamp=time.time()
+                        if math.isfinite(price) and price>0:
+                            with self.lock: self.hour_tick=(key,stamp,price)
+                except Exception: pass
+            time.sleep(3 if n==60 or not exists else 2)
+    def get(self,n,start):
+        with self.lock: return self.values.get((n,int(start.timestamp()))),self.errors.get(n,'Awaiting publication')
+    def hourly(self,start):
+        with self.lock: tick=self.hour_tick
+        return tick[1:] if tick and tick[0]==(60,int(start.timestamp())) else None
+
+@st.cache_resource
+def opening_feed_v42(): return OpeningFeed()
+
+def opening_forecast(price,sigma,seconds):
+    if not all(math.isfinite(x) for x in (price,sigma,seconds)) or min(price,sigma,seconds)<=0: return None
+    width=price*max(sigma,.0001)*math.sqrt(seconds/60)
+    return price,max(0,price-width),price+width
+
 class RadarFeed:
     def __init__(self,feed):
         self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}; self.btc_history=deque(maxlen=3900); self.trend_results={}; self.trend_states={n:SustainedTrend() for n in TREND_WINDOWS}; self.bg=background_v35(); self.adaptive=AdaptiveFive(); self.baseline=None
@@ -732,7 +791,7 @@ class RadarFeed:
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed_v41(): return RadarFeed(live_v41())
+def radar_feed_v42(): return RadarFeed(live_v42())
 
 def trend_stage(hist,n,bias):
     if not bias or bias['side']=='NEUTRAL' or not hist: return None
@@ -768,7 +827,14 @@ def settlement_panel(radar,n,now,bias):
     start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min')
     end=start.timestamp()+60*n
     st.markdown('**Current-round settlement outlook**')
-    target=st.number_input(f'Official price to beat · {n}m',min_value=0.,value=0.,step=.01,format='%.2f',key=f'settle_target_{n}_{int(start.timestamp())}')
+    opening=opening_feed_v42(); auto,error=opening.get(n,start)
+    manual=st.checkbox('Manual target override',key=f'manual42_{n}_{int(start.timestamp())}')
+    if auto and not manual:
+        target=auto[0]; st.metric('Automatic price to beat',f'${target:,.2f}'); st.caption(auto[1])
+    elif manual:
+        target=st.number_input(f'Manual price to beat · {n}m',min_value=0.,value=0.,step=.01,format='%.2f',key=f'settle_target_{n}_{int(start.timestamp())}')
+    else:
+        target=0.; st.caption('Waiting for automatic opening price: '+error)
     with radar.feed.lock:
         oracle=radar.feed.oracle; last=radar.feed.trades[-1] if radar.feed.trades else None
         status=radar.feed.oracle_status; reconnects=radar.feed.oracle_reconnects
@@ -778,8 +844,13 @@ def settlement_panel(radar,n,now,bias):
     if oracle and last and 0<=now-oracle[0]<=max_age and 0<=now-last[0]<=3:
         st.caption(f'Coinbase minus Chainlink: ${last[1]-oracle[1]:+,.2f} (asynchronous quotes)')
     allow_proxy=st.checkbox('Allow Coinbase proxy for paper research',value=False,key=f'proxy41_{n}')
+    if n==60:
+        oracle=opening.hourly(start)
+        last=None
+        allow_proxy=False
+        st.caption('Hourly reference: Binance BTC/USDT candle close snapshot; receipt age only, not exchange event age.')
     if not target:
-        st.caption('Enter this round’s exact official target. Resets each round.'); return
+        st.caption('No verified target yet; settlement estimate paused. Manual override is optional.'); return
     proxy=False
     if not oracle or not 0<=now-oracle[0]<=max_age:
         if allow_proxy and remaining>30 and last and 0<=now-last[0]<=3:
@@ -788,7 +859,7 @@ def settlement_panel(radar,n,now,bias):
         else:
             st.warning('Fresh Chainlink reference unavailable; no settlement estimate.'); return
     else:
-        st.caption('Reference: Chainlink spot (verify actual settlement rules).')
+        st.caption('Reference: Binance hourly candle snapshot' if n==60 else 'Reference: Chainlink spot (verify actual settlement rules).')
     data,_=radar.bg.get('candles',90)
     if data is None:
         st.caption('Waiting for historical volatility.'); return
@@ -804,15 +875,15 @@ def settlement_panel(radar,n,now,bias):
     st.caption(f"Reference ${oracle[1]:,.2f} • target gap ${result['delta']:+,.2f} • {max(0,int(end-now))}s remaining • feed age {now-oracle[0]:.1f}s")
     st.caption(f"Experimental zero-drift UP estimate {result['p']:.1%} • cushion {result['z']:+.2f} volatility units • volatility source {source}. Not calibrated; verify official market rules and feed.")
     # One fixed lead-time sample per round, independent of next-round trials.
-    if not proxy and 5<end-now<=15:
-        trials=st.session_state.setdefault('settlement_v41_trials',{})
+    if not proxy and not manual and n!=60 and 5<end-now<=15:
+        trials=st.session_state.setdefault('settlement_v42_trials',{})
         key=f'{n}:{int(start.timestamp())}'
         trials.setdefault(key,dict(market_minutes=n,start=start.isoformat(),end=end,lead=end-now,target=target,reference=oracle[1],p_up=result['p'],direction=result['side'] if abs(result['z'])>=1 else 'NEUTRAL',trend=bias['side'] if bias else 'Unavailable',health=result['health'],outcome='Unresolved'))
 
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
-    radar=radar_feed_v41()
+    radar=radar_feed_v42()
     if 'radar_positions' not in st.session_state: st.session_state.radar_positions=[]
     if 'trend_trials391' not in st.session_state: st.session_state.trend_trials391={}
     shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
@@ -840,6 +911,18 @@ def radar_panel():
                     st.caption(f"V3.8 comparison: {bias.get('baseline') or 'Warming up'} | Fresh evidence age: {bias['freshness']:.0f}s | Pressure: {bias['pressure'] if bias['pressure'] is not None else 'Unavailable'}")
                 if bias['pending']: st.caption(f"Pending {bias['pending']} • {bias['progress']:.0f}/{bias.get('wait',bias['confirm']*(2 if bias['pending']=='NEUTRAL' else 1))}s confirmation")
             else: st.caption('Sustained trend: warming up, missing history or stale BTC data')
+            lead=start.timestamp()-now
+            if 0<lead<=60:
+                with radar.feed.lock: tick=radar.feed.oracle
+                data,_=radar.bg.get('candles',90)
+                if n==60:
+                    tick=opening_feed_v42().hourly(start-pd.Timedelta(minutes=n))
+                if tick and 0<=now-tick[0]<=3 and data is not None:
+                    sigma=float(np.log(data[0].close).diff().dropna().tail(60).std())
+                    forecast=opening_forecast(tick[1],sigma,lead)
+                    if forecast:
+                        center,lo,hi=forecast
+                        st.caption(f'Next opening estimate ${center:,.2f} | illustrative range ${lo:,.2f}–${hi:,.2f} (zero-drift baseline, unverified; never used as target)')
             settlement_panel(radar,n,now,bias)
             row=rows.get(n)
             if not row: st.caption("Current contract: "+errors.get(n,'Discovering market / warming up')); continue
@@ -859,7 +942,7 @@ def radar_panel():
             if len(hist)>1:
                 chart=pd.DataFrame(hist,columns=['time','BTC','UP','DOWN']); chart['time']=pd.to_datetime(chart.time,unit='s',utc=True); st.line_chart(chart.set_index('time')[['UP','DOWN']]*100)
         st.markdown('### Current-round settlement trials')
-        trials4=st.session_state.get('settlement_v41_trials',{})
+        trials4=st.session_state.get('settlement_v42_trials',{})
         for key,r in list(trials4.items())[-20:]:
             if now>=r['end']:
                 r['outcome']=st.selectbox(f"{r['market_minutes']}m | {r['start']} | {r['direction']}",['Unresolved','UP','DOWN'],index=['Unresolved','UP','DOWN'].index(r['outcome']),key='settle4'+key)
@@ -868,7 +951,7 @@ def radar_panel():
             for n4 in (5,15,60):
                 rr=[r for r in resolved if r['market_minutes']==n4]; directional=[r for r in rr if r['direction']!='NEUTRAL']
                 if rr: st.caption(f"{n4}m: {sum(r['direction']==r['outcome'] for r in directional)}/{len(directional)} directional correct; {len(rr)-len(directional)} neutral; Brier {sum((r['p_up']-int(r['outcome']=='UP'))**2 for r in rr)/len(rr):.3f}")
-            st.download_button('Export current-round trials CSV',pd.DataFrame(list(trials4.values())).to_csv(index=False),'settlement_v41.csv','text/csv')
+            st.download_button('Export current-round trials CSV',pd.DataFrame(list(trials4.values())).to_csv(index=False),'settlement_v42.csv','text/csv')
         st.caption('One snapshot 5–15 seconds before close, while dashboard is active. Enter official outcomes manually; session storage only.')
         st.markdown('### Paired 5-minute next-round trials')
         trials=st.session_state.trend_trials391
@@ -905,23 +988,24 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V4.1',page_icon='📈')
-    st.title('BTC Hybrid V4.1'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V4.2',page_icon='📈')
+    st.title('BTC Hybrid V4.2'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
-    st.subheader('Original hourly settlement predictor')
-    feed=live_v41(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
+    st.subheader('Original hourly predictor · legacy research only')
+    st.caption('This legacy section uses Chainlink/Coinbase, not Binance BTC/USDT. For automatic hourly targets use the radar above. Leave target at zero to disable.')
+    feed=live_v42(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
     st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
     source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
     target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
     tracking=st.checkbox('Enable paper prediction logging (shared app storage)',value=False)
     st.caption('One snapshot per model per 5-minute interval. Logs may disappear on cloud restart. Do not enter personal information.')
     config=(source,target,end.isoformat())
-    engine=st.session_state.get('event_engine_v41')
-    if engine is None or st.session_state.get('event_config_v41')!=config or not engine.thread.is_alive():
+    engine=st.session_state.get('event_engine_v42')
+    if engine is None or st.session_state.get('event_config_v42')!=config or not engine.thread.is_alive():
         if engine is not None: engine.stop()
         engine=EventEngine(feed,bg,source,target,end)
-        st.session_state['event_engine_v41']=engine; st.session_state['event_config_v41']=config
+        st.session_state['event_engine_v42']=engine; st.session_state['event_config_v42']=config
     @st.fragment(run_every='2s')
     def dashboard():
         now=pd.Timestamp.now(tz='UTC')
