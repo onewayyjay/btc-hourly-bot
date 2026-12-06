@@ -109,7 +109,7 @@ def pressure_intelligence(trades, now, started):
         out['pressure_signal']=float(np.clip(signal,-1,1))
     return out
 
-class LiveV34:
+class LiveV35:
     def __init__(self):
         self.changed=threading.Condition(); self.revision=0
         self.lock=threading.Lock(); self.trades=deque(maxlen=30000); self.oracle=None; self.connected_since=0; self.bids={}; self.asks={}; self.book_time=0; self.book_ready=False
@@ -206,7 +206,7 @@ class LiveV34:
         return last,oracle,flow,len(recent)
 
 @st.cache_resource
-def live_v34(): return LiveV34()
+def live_v35(): return LiveV35()
 
 def validate_candles(rows, now):
     df=pd.DataFrame(rows,columns=['time','low','high','open','close','volume'])
@@ -244,7 +244,7 @@ def candles():
     except (requests.RequestException,ValueError,TypeError,KeyError,StopIteration,IndexError) as e: errors.append(f'Kraken: {e}')
     raise ValueError(' | '.join(errors))
 
-class BackgroundV34:
+class BackgroundV35:
     def __init__(self):
         self.lock=threading.Lock(); self.data={}; self.errors={}
         for key,fn,interval in [('candles',candles,20),('kraken',kraken_spot,3),('futures',futures,30)]:
@@ -278,7 +278,42 @@ def futures():
     return {k:float(x[k]) for k in ('openInterest','fundingRate','markPrice') if x.get(k) is not None and math.isfinite(float(x[k]))}
 
 @st.cache_resource
-def background_v34(): return BackgroundV34()
+def background_v35(): return BackgroundV35()
+
+def chart_intelligence(df):
+    """Closed OHLC bars only; confirmed pivots require two subsequent bars."""
+    out={}; votes=[]; weights=[]
+    raw=df[['open','high','low','close']].apply(pd.to_numeric,errors='coerce')
+    for n,w in [(1,1),(5,2),(15,3),(30,2)]:
+        bars=raw.resample(f'{n}min',label='left',closed='left').agg({'open':'first','high':'max','low':'min','close':'last'})
+        counts=raw.close.resample(f'{n}min').count(); bars=bars[counts==n].tail(60)
+        if len(bars)<8 or not np.isfinite(bars.to_numpy()).all() or not (bars.index.to_series().diff().dropna()==pd.Timedelta(minutes=n)).all(): continue
+        o,h,l,c=bars.to_numpy().T
+        if min(l)<=0 or np.any(h<np.maximum(o,c)) or np.any(l>np.minimum(o,c)): continue
+        atr=float(np.mean((h-l)[-14:])); tol=max(atr*.1,c[-1]*.00005)
+        highs=[i for i in range(2,len(c)-2) if h[i]>max(h[i-2:i]) and h[i]>max(h[i+1:i+3])]
+        lows=[i for i in range(2,len(c)-2) if l[i]<min(l[i-2:i]) and l[i]<min(l[i+1:i+3])]
+        structure=0; bos=0; choch=0
+        if len(highs)>=2 and len(lows)>=2:
+            dh=h[highs[-1]]-h[highs[-2]]; dl=l[lows[-1]]-l[lows[-2]]
+            structure=1 if dh>tol and dl>tol else -1 if dh<-tol and dl<-tol else 0
+        resistance=float(h[highs[-1]]) if highs else float(max(h[:-1]))
+        support=float(l[lows[-1]]) if lows else float(min(l[:-1]))
+        broken=1 if c[-1]>resistance+tol and c[-2]<=resistance+tol else -1 if c[-1]<support-tol and c[-2]>=support-tol else 0
+        if broken and structure==broken: bos=broken
+        if broken and structure==-broken: choch=broken
+        body=abs(c[-1]-o[-1]); span=h[-1]-l[-1]; upper=h[-1]-max(o[-1],c[-1]); lower=min(o[-1],c[-1])-l[-1]
+        pattern=0; candle=0
+        if c[-2]<o[-2] and c[-1]>o[-1] and o[-1]<=c[-2] and c[-1]>=o[-2]: pattern=1; candle=1
+        elif c[-2]>o[-2] and c[-1]<o[-1] and o[-1]>=c[-2] and c[-1]<=o[-2]: pattern=-1; candle=-1
+        elif span>0 and body<=span*.1: pattern=3
+        elif body>0 and lower>=2*body and upper<=body and c[-2]<c[-4]: pattern=2; candle=1
+        elif body>0 and upper>=2*body and lower<=body and c[-2]>c[-4]: pattern=-2; candle=-1
+        prefix=f'chart_{n}m_'; score=float(np.clip(.55*structure+.30*(bos or choch)+.15*candle,-1,1))
+        out.update({prefix+'structure':structure,prefix+'bos':bos,prefix+'choch':choch,prefix+'support':support,prefix+'resistance':resistance,prefix+'pattern':pattern,prefix+'score':score})
+        votes.append(score); weights.append(w)
+    if votes: out['chart_signal']=float(np.average(votes,weights=weights))
+    return out
 
 def enhanced(c,df,price,target,minutes,flow,extra):
     probs,eff,sigma,score,e9,e21=predict(c,price,target,minutes,flow)
@@ -309,6 +344,12 @@ def enhanced(c,df,price,target,minutes,flow,extra):
         probs['Pressure intelligence']=p
         if abs(signal)>=.15:
             probs['Hybrid']=.95*probs['Hybrid']+.05*p
+    probs['V3.4 baseline']=probs['Hybrid']
+    if 'chart_signal' in extra:
+        signal=extra['chart_signal']
+        p=probability(price,target,minutes,sigma,.20*sigma*signal*min(5,minutes)/minutes)
+        probs['Price action']=p
+        if abs(signal)>=.15: probs['Hybrid']=.95*probs['Hybrid']+.05*p
     return probs,eff,sigma,score,e9,e21
 
 def probability(price,target,minutes,sigma,drift=0):
@@ -337,7 +378,7 @@ class EventEngine:
     def __init__(self,feed,bg,source,target,end):
         self.feed,self.bg,self.source,self.target,self.end=feed,bg,source,target,end
         self.lock=threading.Lock(); self.active=time.monotonic(); self.closed=False
-        self.result=None; self.error='Prediction engine warming up'; self.count=0
+        self.chart_key=None; self.chart_features={}; self.result=None; self.error='Prediction engine warming up'; self.count=0
         self.thread=threading.Thread(target=self.run,daemon=True); self.thread.start()
     def touch(self):
         with self.lock:
@@ -376,13 +417,17 @@ class EventEngine:
         df,candle_source=data; c=df.close.astype(float)
         if now.timestamp()-df.index[-1].timestamp()>150: raise ValueError('Historical candles became stale')
         price=tick[1]; extra=self.feed.extras()
+        chart_key=(id(df),df.index[-1],candle_source)
+        if chart_key!=self.chart_key:
+            self.chart_features=chart_intelligence(df); self.chart_key=chart_key
+        extra.update(self.chart_features)
         spot,spot_error=self.bg.get('kraken',12); fut,fut_error=self.bg.get('futures',90)
         if spot is not None and last and 0<=now.timestamp()-last[0]<=10: extra['kraken_coinbase_basis_bps']=(spot/last[1]-1)*10000
         if fut: extra.update({'futures_'+k:v for k,v in fut.items()})
         probs,eff,sigma,score,e9,e21=enhanced(c,df,price,self.target,seconds/60,flow,extra)
         return dict(now=now,seconds=seconds,tick=tick,price=price,flow=flow,count=count,c=c,candle_source=candle_source,extra=extra,spot=spot,spot_error=spot_error,fut=fut,fut_error=fut_error,probs=probs,eff=eff,sigma=sigma,score=score,e9=e9,e21=e21,ms=(time.perf_counter()-started)*1000,completed=time.time())
 
-DB=os.environ.get('BTC_PAPER_DB','btc_paper_v34.sqlite')
+DB=os.environ.get('BTC_PAPER_DB','btc_paper_v35.sqlite')
 def db():
     con=sqlite3.connect(DB,timeout=10)
     con.execute('CREATE TABLE IF NOT EXISTS forecasts (hour TEXT, bucket INTEGER, model TEXT, p REAL, target REAL, source TEXT, recorded TEXT, outcome INTEGER, PRIMARY KEY(hour,bucket,model,source))')
@@ -398,20 +443,20 @@ def history():
     with db() as con: return pd.read_sql_query('SELECT * FROM forecasts ORDER BY hour DESC,bucket,model',con)
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hourly Hybrid V3.4',page_icon='📈')
-    st.title('BTC Hourly Hybrid V3.4'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
-    feed=live_v34(); bg=background_v34(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
+    st.set_page_config(page_title='BTC Hourly Hybrid V3.5',page_icon='📈')
+    st.title('BTC Hourly Hybrid V3.5'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    feed=live_v35(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
     st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
     source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
     target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
     tracking=st.checkbox('Enable paper prediction logging (shared app storage)',value=False)
     st.caption('One snapshot per model per 5-minute interval. Logs may disappear on cloud restart. Do not enter personal information.')
     config=(source,target,end.isoformat())
-    engine=st.session_state.get('event_engine_v34')
-    if engine is None or st.session_state.get('event_config_v34')!=config or not engine.thread.is_alive():
+    engine=st.session_state.get('event_engine_v35')
+    if engine is None or st.session_state.get('event_config_v35')!=config or not engine.thread.is_alive():
         if engine is not None: engine.stop()
         engine=EventEngine(feed,bg,source,target,end)
-        st.session_state['event_engine_v34']=engine; st.session_state['event_config_v34']=config
+        st.session_state['event_engine_v35']=engine; st.session_state['event_config_v35']=config
     @st.fragment(run_every='2s')
     def dashboard():
         now=pd.Timestamp.now(tz='UTC')
@@ -468,8 +513,20 @@ if __name__=='__main__':
                 st.write(' | '.join(flags) if flags else 'No flagged pressure pattern')
             else: st.caption('Waiting for at least 60 seconds of retained trade history and sufficient trades.')
             st.caption('Coinbase executed taker volume only. Experimental thresholds; absorption and exhaustion are proxies. Pressure has at most 5% hybrid weight; neutral signals do not alter the baseline.')
+        with st.expander('Price action intelligence',expanded=True):
+            labels={0:'None',1:'Bullish engulfing',-1:'Bearish engulfing',2:'Hammer',-2:'Shooting star',3:'Doji'}
+            directions={-1:'Bearish',0:'Mixed',1:'Bullish'}
+            rows=[]
+            for n in (1,5,15,30):
+                k=f'chart_{n}m_'
+                if k+'structure' not in extra: continue
+                rows.append({'Chart':f'{n}m','Structure':directions[extra[k+'structure']], 'BOS':directions[extra[k+'bos']] if extra[k+'bos'] else 'None','CHoCH':directions[extra[k+'choch']] if extra[k+'choch'] else 'None','Pattern':labels[extra[k+'pattern']], 'Support':round(extra[k+'support'],2),'Resistance':round(extra[k+'resistance'],2)})
+            if rows: st.dataframe(pd.DataFrame(rows),hide_index=True)
+            else: st.caption('Waiting for valid closed OHLC bars.')
+            if 'chart_signal' in extra: st.metric('Chart signal',directions[int(np.sign(extra['chart_signal']))] if abs(extra['chart_signal'])>=.15 else 'Mixed',f"{extra['chart_signal']:+.2f}",delta_color='off')
+            st.caption('Closed candles only; two-bar pivot confirmation. Higher timeframes require more complete history. Experimental 5% blend; not calibrated odds.')
         st.metric('Hybrid direction','UP' if probs['Hybrid']>=.5 else 'DOWN',f"UP model estimate {probs['Hybrid']:.1%}",delta_color='off')
-        st.caption('Not calibrated odds. V3.4 adds an experimental 5% pressure blend when directional; V3.3 sweep logic and baseline are retained. Weights are not trained.')
+        st.caption('Not calibrated odds. V3.5 adds an experimental 5% chart blend when directional; V3.4 baseline is retained. Weights are not trained.')
         st.write(f"Regime: {'Trending' if eff>=.30 else 'Mixed / choppy'} | Momentum votes {score:+d}/6 | Volatility {sigma:.3%}/min")
         st.dataframe(pd.DataFrame([{'Model':k,'Direction':'UP' if p>=.5 else 'DOWN','UP estimate':f'{p:.1%}'} for k,p in probs.items()]),hide_index=True)
         st.metric('Distance to target',f'${price-target:+,.2f}')
