@@ -269,7 +269,7 @@ class LiveV35:
         return last,oracle,flow,len(recent)
 
 @st.cache_resource
-def live_v431(): return LiveV35()
+def live_v44(): return LiveV35()
 
 def validate_candles(rows, now):
     df=pd.DataFrame(rows,columns=['time','low','high','open','close','volume'])
@@ -638,7 +638,7 @@ class AdaptiveFive(SustainedTrend):
         return dict(side=self.side,fast=fast,short=short,primary=primary,broad=broad,score=effective,raw_score=score,structure=structure,label=health+' / '+(', '.join(opposing) or 'monitoring fresh evidence'),health=health,freshness=age,pressure=pressure,duration=now-self.since if self.since is not None else 0,flips=self.flips,changes=self.changes,pending=self.pending,progress=0 if self.pending_since is None else now-self.pending_since,confirm=wait,wait=wait)
 
 
-def sustained_features(hist, candles_data,n,now, adaptive=False):
+def sustained_features(hist, candles_data,n,now, adaptive=False, partial=False):
     fast,short,primary,broad,_=(5,30,135,300,10) if adaptive and n==5 else TREND_WINDOWS[n]
     if not hist or not 0<=now-hist[-1][0]<=4: return None
     t,p=hist[-1]
@@ -661,8 +661,9 @@ def sustained_features(hist, candles_data,n,now, adaptive=False):
             if ts<=target: return price if target-ts<=65 else None
         return None
     refs=[prior(w) for w in (fast,short,primary,broad)]
-    if any(x is None or x<=0 for x in refs): return None
-    moves=[10000*(p/x-1) for x in refs]
+    if not partial and any(x is None or x<=0 for x in refs): return None
+    moves=[10000*(p/x-1) if x is not None and x>0 else None for x in refs]
+    if partial and (sum(x is not None for x in moves)<2 or not any(x is not None for x in moves[1:])): return None
     # Completed candle swing proxy: compare nonoverlapping blocks of highs/lows.
     structure=0
     if historical:
@@ -725,7 +726,7 @@ class OpeningFeed:
         return tick[1:] if tick and tick[0]==(60,int(start.timestamp())) else None
 
 @st.cache_resource
-def opening_feed_v431(): return OpeningFeed()
+def opening_feed_v44(): return OpeningFeed()
 
 def opening_forecast(price,sigma,seconds):
     if not all(math.isfinite(x) for x in (price,sigma,seconds)) or min(price,sigma,seconds)<=0: return None
@@ -766,6 +767,12 @@ class RadarFeed:
     def next_bias(self,n,now):
         with self.lock: result=self.trend_results.get(n)
         return result[1] if result and 0<=now-result[0]<=4 else None
+    def partial_bias(self,n,now,data):
+        with self.lock: hist=list(self.btc_history)
+        features=sustained_features(hist,data,n,now,adaptive=(n==5),partial=True)
+        if features is None: return None
+        moves,structure=features
+        return dict(zip(("fast","short","primary","broad"),moves),structure=structure,side="NEUTRAL",health="Partial history",partial=True,pending=None)
     def run(self,n):
         market=None; hist=deque(maxlen=2400); retry=0
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -791,7 +798,7 @@ class RadarFeed:
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed_v431(): return RadarFeed(live_v431())
+def radar_feed_v44(): return RadarFeed(live_v44())
 
 def trend_stage(hist,n,bias):
     if not bias or bias['side']=='NEUTRAL' or not hist: return None
@@ -827,7 +834,7 @@ def settlement_panel(radar,n,now,bias):
     start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min')
     end=start.timestamp()+60*n
     st.markdown('**Current-round settlement outlook**')
-    opening=opening_feed_v431(); auto,error=opening.get(n,start)
+    opening=opening_feed_v44(); auto,error=opening.get(n,start)
     manual=st.checkbox('Manual target override',key=f'manual42_{n}_{int(start.timestamp())}')
     if auto and not manual:
         target=auto[0]; st.metric('Automatic price to beat',f'${target:,.2f}'); st.caption(auto[1])
@@ -888,8 +895,10 @@ def next_settlement_forecast(price, sigma, lead, n, bias, extra):
     sigma=max(sigma,.0001)
     windows=(5,30,135,300) if n==5 else TREND_WINDOWS[n][:4]
     # Scale each observed move by its own volatility horizon; shrink extrapolation.
-    momentum=[float(np.clip(bias[k]/10000/(sigma*math.sqrt(w/60)),-2,2)) for k,w in zip(('fast','short','primary','broad'),windows)]
-    m=float(np.dot(momentum,[.10,.25,.40,.25]))
+    available=[(float(np.clip(bias[k]/10000/(sigma*math.sqrt(w/60)),-2,2)),weight) for k,w,weight in zip(('fast','short','primary','broad'),windows,(.10,.25,.40,.25)) if bias.get(k) is not None and math.isfinite(bias[k])]
+    if len(available)<2: return None
+    coverage=sum(w for _,w in available)
+    m=sum(v*w for v,w in available)/coverage
     signals={'momentum':(m,.50),'structure':(float(bias['structure']),.15)}
     for key,label,weight in [('pressure_signal','pressure',.15),('depth','liquidity',.08),('chart_signal','chart',.07)]:
         val=extra.get(key)
@@ -897,7 +906,10 @@ def next_settlement_forecast(price, sigma, lead, n, bias, extra):
     if extra.get('sweep_confirmed'): signals['sweep']=(float(np.clip(extra.get('sweep_signal',0),-1,1)),.05)
     # Missing signals contribute no directional evidence; do not renormalize.
     score=sum(v*w for v,w in signals.values())
-    if bias.get('pending') or bias.get('health') in ('Weakening','Exhausted','Invalidated','Unconfirmed'): score*=.5
+    total=sum(abs(v*w) for v,w in signals.values())
+    agreement=abs(score)/total if total>1e-12 else 0.
+    if bias.get('pending') or bias.get('health') in ('Weakening','Exhausted','Invalidated','Unconfirmed'): score*=.8
+    if bias.get('partial'): score*=max(.5,coverage)
     # Attenuate evidence as the start gets farther away; cap at half a sigma.
     effect=float(np.clip(.5*score,-.5,.5))*math.exp(-lead/(60*n))
     open_move=float(np.clip(.20*m,-.35,.35))*sigma*math.sqrt(lead/60)
@@ -906,14 +918,17 @@ def next_settlement_forecast(price, sigma, lead, n, bias, extra):
     ret=effect*spread
     closing=opening*math.exp(ret)
     p=.5*(1+math.erf(effect/math.sqrt(2)))
-    side='UP' if effect>=.15 else 'DOWN' if effect<=-.15 else 'NEUTRAL'
+    threshold=.025 if sigma<.001 else .04
+    side='UP' if effect>=threshold and agreement>=.25 else 'DOWN' if effect<=-threshold and agreement>=.25 else 'NEUTRAL'
+    strength='High' if abs(effect)>=.25 and agreement>=.7 and not bias.get('partial') else 'Moderate' if abs(effect)>=.10 and agreement>=.5 and not bias.get('partial') else 'Low'
+    if side=='NEUTRAL': strength='Mixed / weak'
     aligned=side==bias['side'] and not bias.get('pending') and bias.get('health','Healthy')=='Healthy'
     if n!=5: aligned=aligned and bias.get('label')=='Trend maintained'
     health='Aligned evidence' if aligned and abs(effect)>=.25 else 'Mixed / limited evidence'
     if side=='NEUTRAL': health='Uncertain / neutral'
     open_width=sigma*math.sqrt(lead/60)
     close_width=sigma*math.sqrt(n+lead/60)
-    return dict(opening=opening,closing=closing,open_low=opening*math.exp(-open_width),open_high=opening*math.exp(open_width),close_low=closing*math.exp(-close_width),close_high=closing*math.exp(close_width),p_up=p,direction=side,health=health,score=score,signals=','.join(signals),delta=closing-opening)
+    return dict(opening=opening,closing=closing,open_low=opening*math.exp(-open_width),open_high=opening*math.exp(open_width),close_low=closing*math.exp(-close_width),close_high=closing*math.exp(close_width),p_up=p,direction=side,health=health,score=score,signals=','.join(signals),delta=closing-opening,strength=strength,coverage=coverage,agreement=agreement)
 
 @st.cache_data(ttl=20,show_spinner=False)
 def forecast_chart(df):
@@ -921,10 +936,18 @@ def forecast_chart(df):
 
 def next_settlement_panel(radar,n,now,bias,start,extra,data):
     st.markdown('**Next-round settlement forecast**')
+    now=time.time()
     lead=start.timestamp()-now
     st.caption('Forecast for '+start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')+' → '+(start+pd.Timedelta(minutes=n)).tz_convert('America/New_York').strftime('%I:%M:%S %p ET'))
-    if data is None or bias is None or lead<=0:
-        st.caption('Waiting for fresh trend and volatility data.'); return
+    if lead<=0:
+        st.caption('Round rolled over; awaiting next refresh.'); return
+    if data is None:
+        st.caption('Unavailable: historical volatility data missing.'); return
+    if bias is None:
+        bias=radar.partial_bias(n,now,data)
+        if bias is None:
+            st.caption('Unavailable: fewer than two reliable momentum windows or stale live samples.'); return
+        st.caption('Partial trend history: lower signal strength; full trend state unchanged.')
     df,candle_source=data
     if now-df.index[-1].timestamp()>150:
         st.caption('Historical candles stale.'); return
@@ -932,18 +955,21 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
         tick=radar.feed.oracle; last=radar.feed.trades[-1] if radar.feed.trades else None
     source='Chainlink'; proxy=False
     if n==60:
-        tick=opening_feed_v431().hourly(start-pd.Timedelta(minutes=n)); source='Binance BTC/USDT snapshot (receipt age)'
+        tick=opening_feed_v44().hourly(start-pd.Timedelta(minutes=n)); source='Binance BTC/USDT snapshot (receipt age)'
     if not tick or not 0<=now-tick[0]<=3:
         if last and 0<=now-last[0]<=3:
             tick=last; proxy=True; source='Coinbase BTC/USD proxy'
         else:
             st.caption('No fresh reference or proxy price.'); return
     r=np.log(df.close).diff().dropna()
-    if len(r)<30: return
+    if len(r)<15:
+        st.caption('Unavailable: fewer than 15 historical returns.'); return
     sigma=max(float(r.tail(30).std()),float(r.tail(120).std()))
     f=next_settlement_forecast(tick[1],sigma,lead,n,bias,extra)
-    if f is None: return
+    if f is None:
+        st.caption('Unavailable: invalid price, volatility or momentum inputs.'); return
     st.metric('Next round settlement direction',f['direction'])
+    st.caption(f"Signal strength: {f['strength']} • momentum coverage {f['coverage']:.0%} • directional agreement {f['agreement']:.0%}. Heuristic, not calibrated confidence.")
     st.write(f['health'] + (' · proxy research only' if proxy else ''))
     a,b=st.columns(2)
     a.metric('Estimated opening',f"${f['opening']:,.2f}")
@@ -951,27 +977,34 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
     st.caption(f"Illustrative opening range ${f['open_low']:,.2f}–${f['open_high']:,.2f} | closing range ${f['close_low']:,.2f}–${f['close_high']:,.2f}")
     st.caption(f"Experimental UP estimate {f['p_up']:.1%} • {lead:.0f}s to opening • {source} • volatility: {candle_source}. Not calibrated; ranges are not validated prediction intervals.")
     if proxy: st.warning('Proxy prices may differ from official settlement. Not an official target.')
-    if 5<lead<=15:
-        trials=st.session_state.setdefault('next431_trials',{})
-        key=f'{n}:{int(start.timestamp())}'
-        trials.setdefault(key,dict(f,market_minutes=n,start=start.isoformat(),end=start.timestamp()+60*n,lead=lead,source=source,proxy=proxy,trend=bias['side'],reference=tick[1],outcome='Unresolved',actual_open=None,actual_close=None))
+    checkpoint=forecast_checkpoint(lead)
+    if checkpoint is not None:
+        trials=st.session_state.setdefault('next44_trials',{})
+        key=f'{n}:{int(start.timestamp())}:{checkpoint}'
+        trials.setdefault(key,dict(f,checkpoint=checkpoint,market_minutes=n,start=start.isoformat(),end=start.timestamp()+60*n,lead=lead,source=source,proxy=proxy,trend=bias['side'],reference=tick[1],outcome='Unresolved',actual_open=None,actual_close=None))
+
+def forecast_checkpoint(lead):
+    for checkpoint in (5,10,15,30):
+        if checkpoint-5<lead<=checkpoint: return checkpoint
+    return None
 
 def next_trials_panel(now):
-    st.markdown('### Next-round settlement forecast trials (V4.3.1)')
-    trials=st.session_state.get('next431_trials',{})
+    st.markdown('### Next-round settlement forecast trials (V4.4)')
+    trials=st.session_state.get('next44_trials',{})
     for key,r in list(trials.items())[-30:]:
         if now<r['end']: continue
-        with st.expander(f"{r['market_minutes']}m | {r['start']} | {r['direction']}"):
+        with st.expander(f"{r['market_minutes']}m | {r['start']} | {r['checkpoint']}s | {r['direction']}"):
             a=st.number_input('Official opening (0 = unknown)',min_value=0.,value=float(r['actual_open'] or 0),format='%.2f',key='n43open'+key)
             b=st.number_input('Official closing (0 = unknown)',min_value=0.,value=float(r['actual_close'] or 0),format='%.2f',key='n43close'+key)
             r['actual_open']=a or None; r['actual_close']=b or None
             r['outcome']=st.selectbox('Verified official outcome (check market rules)', ['Unresolved','UP','DOWN'],index=['Unresolved','UP','DOWN'].index(r['outcome']),key='n43out'+key)
     for n in (5,15,60):
         for proxy in (False,True):
-            rows=[r for r in trials.values() if r['market_minutes']==n and r['proxy']==proxy]
+          for checkpoint in (30,15,10,5):
+            rows=[r for r in trials.values() if r['market_minutes']==n and r['proxy']==proxy and r['checkpoint']==checkpoint]
             rr=[r for r in rows if r['outcome']!='Unresolved']; dd=[r for r in rr if r['direction']!='NEUTRAL']
             if not rows: continue
-            label=f'{n}m '+('proxy' if proxy else 'reference')
+            label=f'{n}m / {checkpoint}s '+('proxy' if proxy else 'reference')
             if rr:
                 brier=sum((r['p_up']-int(r['outcome']=='UP'))**2 for r in rr)/len(rr)
                 st.caption(f"{label}: {sum(r['direction']==r['outcome'] for r in dd)}/{len(dd)} directional correct; {len(rr)-len(dd)} neutral; Brier {brier:.3f} (0.25 = constant 50% baseline).")
@@ -982,14 +1015,14 @@ def next_trials_panel(now):
                     mae=sum(abs(r[pred]-r['actual_'+k]) for r in matched)/len(matched)
                     base=sum(abs(r['reference']-r['actual_'+k]) for r in matched)/len(matched)
                     st.caption(f'{label} {k} MAE ${mae:.2f} vs unchanged-price baseline ${base:.2f} ({len(matched)} rounds)')
-    if trials: st.download_button('Export next-round forecast CSV',pd.DataFrame(list(trials.values())).to_csv(index=False),'next_settlement_v431.csv','text/csv')
-    st.caption('One pre-opening forecast per round, captured 5–15 seconds before open while dashboard is active. Enter verified outcomes manually. Session storage only; export before closing.')
+    if trials: st.download_button('Export next-round forecast CSV',pd.DataFrame(list(trials.values())).to_csv(index=False),'next_settlement_v44.csv','text/csv')
+    st.caption('First available forecast in each 5-second window ending at 30, 15, 10 and 5 seconds remaining, while dashboard is active. Missed windows are not backfilled. Checkpoints within a round are correlated. Enter verified outcomes manually. Session storage only; export before closing.')
 
 
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
-    radar=radar_feed_v431()
+    radar=radar_feed_v44()
     if 'radar_positions' not in st.session_state: st.session_state.radar_positions=[]
     if 'trend_trials391' not in st.session_state: st.session_state.trend_trials391={}
     shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
@@ -1044,7 +1077,7 @@ def radar_panel():
         trials4=st.session_state.get('settlement_v42_trials',{})
         for key,r in list(trials4.items())[-20:]:
             if now>=r['end']:
-                r['outcome']=st.selectbox(f"{r['market_minutes']}m | {r['start']} | {r['direction']}",['Unresolved','UP','DOWN'],index=['Unresolved','UP','DOWN'].index(r['outcome']),key='settle4'+key)
+                r['outcome']=st.selectbox(f"{r['market_minutes']}m | {r['start']} | {r['checkpoint']}s | {r['direction']}",['Unresolved','UP','DOWN'],index=['Unresolved','UP','DOWN'].index(r['outcome']),key='settle4'+key)
         if trials4:
             resolved=[r for r in trials4.values() if r['outcome']!='Unresolved']
             for n4 in (5,15,60):
@@ -1087,24 +1120,24 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V4.3.1',page_icon='📈')
-    st.title('BTC Hybrid V4.3.1'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V4.4',page_icon='📈')
+    st.title('BTC Hybrid V4.4'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly predictor · legacy research only')
     st.caption('This legacy section uses Chainlink/Coinbase, not Binance BTC/USDT. For automatic hourly targets use the radar above. Leave target at zero to disable.')
-    feed=live_v431(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
+    feed=live_v44(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
     st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
     source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
     target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
     tracking=st.checkbox('Enable paper prediction logging (shared app storage)',value=False)
     st.caption('One snapshot per model per 5-minute interval. Logs may disappear on cloud restart. Do not enter personal information.')
     config=(source,target,end.isoformat())
-    engine=st.session_state.get('event_engine_v431')
-    if engine is None or st.session_state.get('event_config_v431')!=config or not engine.thread.is_alive():
+    engine=st.session_state.get('event_engine_v44')
+    if engine is None or st.session_state.get('event_config_v44')!=config or not engine.thread.is_alive():
         if engine is not None: engine.stop()
         engine=EventEngine(feed,bg,source,target,end)
-        st.session_state['event_engine_v431']=engine; st.session_state['event_config_v431']=config
+        st.session_state['event_engine_v44']=engine; st.session_state['event_config_v44']=config
     @st.fragment(run_every='2s')
     def dashboard():
         now=pd.Timestamp.now(tz='UTC')
