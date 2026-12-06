@@ -38,11 +38,15 @@ import json, threading, time, sqlite3, os
 from collections import deque
 import websocket
 
-class LiveV31:
+class LiveV32:
     def __init__(self):
+        self.changed=threading.Condition(); self.revision=0
         self.lock=threading.Lock(); self.trades=deque(maxlen=30000); self.oracle=None; self.connected_since=0; self.bids={}; self.asks={}; self.book_time=0; self.book_ready=False
         for kind in ('coinbase','oracle'):
             threading.Thread(target=self.loop,args=(kind,),daemon=True).start()
+    def notify(self):
+        with self.changed:
+            self.revision+=1; self.changed.notify_all()
     def loop(self,kind):
         url='wss://ws-feed.exchange.coinbase.com' if kind=='coinbase' else 'wss://ws-live-data.polymarket.com'
         def opened(ws):
@@ -64,15 +68,18 @@ class LiveV31:
                                 if q==0: book.pop(p,None)
                                 else: book[p]=q
                         self.book_time=time.time()
+                    self.notify()
                 elif kind=='coinbase' and d.get('type')=='match'  and d.get('product_id')=='BTC-USD':
                     t=pd.Timestamp(d['time']).timestamp(); p=float(d['price']); q=float(d['size']); side=d['side']
                     if side not in ('buy','sell') or not all(map(math.isfinite,(t,p,q))) or p<=0 or q<=0: return
                     with self.lock: self.trades.append((t,p,q,1 if side=='sell' else -1))
+                    self.notify()
                 elif kind=='oracle' and d.get('topic')=='crypto_prices_chainlink':
                     v=d['payload']; p=float(v['value']); t=float(v['timestamp'])/1000
                     if v.get('symbol','').lower()=='btc/usd' and p>0 and math.isfinite(p) and math.isfinite(t):
                         with self.lock:
                             if self.oracle is None or t>=self.oracle[0]: self.oracle=(t,p)
+                        self.notify()
             except (ValueError,TypeError,KeyError,AttributeError): pass
         while True:
             try:
@@ -125,7 +132,7 @@ class LiveV31:
         return last,oracle,flow,len(recent)
 
 @st.cache_resource
-def live_v31(): return LiveV31()
+def live_v32(): return LiveV32()
 
 def validate_candles(rows, now):
     df=pd.DataFrame(rows,columns=['time','low','high','open','close','volume'])
@@ -163,7 +170,7 @@ def candles():
     except (requests.RequestException,ValueError,TypeError,KeyError,StopIteration,IndexError) as e: errors.append(f'Kraken: {e}')
     raise ValueError(' | '.join(errors))
 
-class BackgroundV31:
+class BackgroundV32:
     def __init__(self):
         self.lock=threading.Lock(); self.data={}; self.errors={}
         for key,fn,interval in [('candles',candles,20),('kraken',kraken_spot,3),('futures',futures,30)]:
@@ -197,7 +204,7 @@ def futures():
     return {k:float(x[k]) for k in ('openInterest','fundingRate','markPrice') if x.get(k) is not None and math.isfinite(float(x[k]))}
 
 @st.cache_resource
-def background_v31(): return BackgroundV31()
+def background_v32(): return BackgroundV32()
 
 def enhanced(c,df,price,target,minutes,flow,extra):
     probs,eff,sigma,score,e9,e21=predict(c,price,target,minutes,flow)
@@ -236,7 +243,59 @@ def predict(c,price,target,minutes,flow):
     probs['Hybrid']=sum(probs[k]*v for k,v in weights.items())/sum(weights.values())
     return probs,efficiency,sigma,score,e9,e21
 
-DB=os.environ.get('BTC_PAPER_DB','btc_paper_v3.sqlite')
+class EventEngine:
+    """Session-owned worker. Feed events wake it; a timer also checks expiry.
+    No Streamlit calls or database writes from this thread.
+    """
+    def __init__(self,feed,bg,source,target,end):
+        self.feed,self.bg,self.source,self.target,self.end=feed,bg,source,target,end
+        self.lock=threading.Lock(); self.active=time.monotonic(); self.closed=False
+        self.result=None; self.error='Prediction engine warming up'; self.count=0
+        self.thread=threading.Thread(target=self.run,daemon=True); self.thread.start()
+    def touch(self):
+        with self.lock:
+            self.active=time.monotonic()
+            return self.result,self.error,self.count
+    def stop(self):
+        with self.lock: self.closed=True
+        self.feed.notify()
+    def run(self):
+        revision=-1; previous=0.
+        while True:
+            with self.lock:
+                if self.closed or time.monotonic()-self.active>45: return
+            with self.feed.changed:
+                self.feed.changed.wait_for(lambda: self.feed.revision!=revision,timeout=1.)
+                revision=self.feed.revision
+            delay=.25-(time.monotonic()-previous)
+            if delay>0: time.sleep(delay)
+            previous=time.monotonic()
+            try:
+                result=self.calculate(); error=None
+            except Exception as exc:
+                result=None; error=str(exc)[:300]
+            with self.lock:
+                if self.closed: return
+                self.result=result; self.error=error; self.count+=int(result is not None)
+    def calculate(self):
+        started=time.perf_counter()
+        now=pd.Timestamp.now(tz='UTC'); seconds=(self.end-now).total_seconds()
+        if seconds<=0: raise ValueError('Market expired')
+        if not self.target: raise ValueError('Enter the exact target to start predictions.')
+        last,oracle,flow,count=self.feed.snapshot(); tick=oracle if self.source.startswith('Chainlink') else last
+        if tick is None or not 0<=now.timestamp()-tick[0]<=15: raise ValueError('Selected feed warming up or stale')
+        data,error=self.bg.get('candles',90)
+        if data is None: raise ValueError(f'Candle data unavailable: {error}')
+        df,candle_source=data; c=df.close.astype(float)
+        if now.timestamp()-df.index[-1].timestamp()>150: raise ValueError('Historical candles became stale')
+        price=tick[1]; extra=self.feed.extras()
+        spot,spot_error=self.bg.get('kraken',12); fut,fut_error=self.bg.get('futures',90)
+        if spot is not None and last and 0<=now.timestamp()-last[0]<=10: extra['kraken_coinbase_basis_bps']=(spot/last[1]-1)*10000
+        if fut: extra.update({'futures_'+k:v for k,v in fut.items()})
+        probs,eff,sigma,score,e9,e21=enhanced(c,df,price,self.target,seconds/60,flow,extra)
+        return dict(now=now,seconds=seconds,tick=tick,price=price,flow=flow,count=count,c=c,candle_source=candle_source,extra=extra,spot=spot,spot_error=spot_error,fut=fut,fut_error=fut_error,probs=probs,eff=eff,sigma=sigma,score=score,e9=e9,e21=e21,ms=(time.perf_counter()-started)*1000,completed=time.time())
+
+DB=os.environ.get('BTC_PAPER_DB','btc_paper_v32.sqlite')
 def db():
     con=sqlite3.connect(DB,timeout=10)
     con.execute('CREATE TABLE IF NOT EXISTS forecasts (hour TEXT, bucket INTEGER, model TEXT, p REAL, target REAL, source TEXT, recorded TEXT, outcome INTEGER, PRIMARY KEY(hour,bucket,model,source))')
@@ -252,44 +311,44 @@ def history():
     with db() as con: return pd.read_sql_query('SELECT * FROM forecasts ORDER BY hour DESC,bucket,model',con)
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hourly Hybrid V3.1',page_icon='📈')
-    st.title('BTC Hourly Hybrid V3.1'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
-    feed=live_v31(); bg=background_v31(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
+    st.set_page_config(page_title='BTC Hourly Hybrid V3.2',page_icon='📈')
+    st.title('BTC Hourly Hybrid V3.2'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    feed=live_v32(); bg=background_v32(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
     st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
     source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
     target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
     tracking=st.checkbox('Enable paper prediction logging (shared app storage)',value=False)
     st.caption('One snapshot per model per 5-minute interval. Logs may disappear on cloud restart. Do not enter personal information.')
+    config=(source,target,end.isoformat())
+    engine=st.session_state.get('event_engine_v32')
+    if engine is None or st.session_state.get('event_config_v32')!=config or not engine.thread.is_alive():
+        if engine is not None: engine.stop()
+        engine=EventEngine(feed,bg,source,target,end)
+        st.session_state['event_engine_v32']=engine; st.session_state['event_config_v32']=config
     @st.fragment(run_every='2s')
     def dashboard():
         now=pd.Timestamp.now(tz='UTC')
         if now>=end: st.rerun()
-        last,oracle,flow,count=feed.snapshot(); tick=oracle if source.startswith('Chainlink') else last
-        col_a,col_b=st.columns(2); a=col_a.empty(); b=col_b.empty()
-        seconds=(end-now).total_seconds(); b.metric('Time remaining',f'{int(seconds)//60}:{int(seconds)%60:02d}')
-        if tick is None or not 0<=now.timestamp()-tick[0]<=15:
-            a.metric('Reference price','Unavailable'); st.warning('Selected feed warming up or stale. No prediction. Check connection or explicitly choose proxy.'); return
-        price=tick[1]; a.metric('Reference price',f'${price:,.2f}'); st.caption(f'Feed age: {now.timestamp()-tick[0]:.1f}s • 2-second dashboard refresh')
-        st.write('60-second executed trade imbalance: '+(f'{flow:+.1%} ({count} trades)' if flow is not None else 'warming up / unavailable'))
+        if not engine.thread.is_alive(): st.rerun()
+        result,error,updates=engine.touch()
+        a,b=st.columns(2); seconds=(end-now).total_seconds()
+        b.metric('Time remaining',f'{int(seconds)//60}:{int(seconds)%60:02d}')
+        last,oracle,live_flow,live_count=feed.snapshot(); live_tick=oracle if source.startswith('Chainlink') else last
+        fresh=live_tick is not None and 0<=time.time()-live_tick[0]<=15
+        a.metric('Reference price',f'${live_tick[1]:,.2f}' if fresh else 'Unavailable')
+        if not fresh: st.warning('Selected feed warming up or stale. No prediction.'); return
         if not target: st.info('Enter the exact target to start predictions.'); return
-        data,error=bg.get('candles',90)
-        if data is None: st.warning(f'Candle data unavailable: {error}'); return
-        df,candle_source=data; c=df.close.astype(float)
-        now=pd.Timestamp.now(tz='UTC'); seconds=(end-now).total_seconds()
-        if seconds<=0: st.rerun()
-        last,oracle,flow,count=feed.snapshot(); tick=oracle if source.startswith('Chainlink') else last
-        if tick is None or not 0<=now.timestamp()-tick[0]<=15: st.warning('Price became stale while loading candles.'); return
-        if now.timestamp()-df.index[-1].timestamp()>150: st.warning('Historical candles became stale.'); return
-        price=tick[1]; a.metric('Reference price',f'${price:,.2f}'); b.metric('Time remaining',f'{int(seconds)//60}:{int(seconds)%60:02d}')
+        if result is None: st.warning(error or 'Prediction engine warming up'); return
+        if time.time()-result['completed']>3 or not 0<=time.time()-result['tick'][0]<=15:
+            st.warning('Prediction snapshot stale; waiting for fresh calculation.'); return
+        now=result['now']; seconds=result['seconds']; tick=result['tick']; price=result['price']; flow=result['flow']; count=result['count']
+        c=result['c']; candle_source=result['candle_source']; extra=result['extra']; spot=result['spot']; spot_error=result['spot_error']; fut=result['fut']; fut_error=result['fut_error']
+        probs=result['probs']; eff=result['eff']; sigma=result['sigma']; score=result['score']; e9=result['e9']; e21=result['e21']
+        st.caption(f"Prediction input age: {time.time()-tick[0]:.2f}s • Compute: {result['ms']:.1f} ms • Snapshot age: {time.time()-result['completed']:.2f}s • Updates: {updates}")
+        st.caption('Event-driven engine: up to 4 calculations/sec; 2-second dashboard refresh. Prediction uses the snapshot price below.')
+        st.write(f'Prediction reference price: ${price:,.2f}')
+        st.write('60-second executed trade imbalance: '+(f'{flow:+.1%} ({count} trades)' if flow is not None else 'warming up / unavailable'))
         st.caption('Historical candle source: '+candle_source)
-        if not callable(getattr(feed, "extras", None)):
-            st.error("Incompatible cached live feed. Reboot the app to load V3.1.")
-            return
-        extra=feed.extras()
-        spot,spot_error=bg.get('kraken',12); fut,fut_error=bg.get('futures',90)
-        if spot is not None and last and 0<=now.timestamp()-last[0]<=10: extra['kraken_coinbase_basis_bps']=(spot/last[1]-1)*10000
-        if fut: extra.update({'futures_'+k:v for k,v in fut.items()})
-        probs,eff,sigma,score,e9,e21=enhanced(c,df,price,target,seconds/60,flow,extra)
         with st.expander('Additional market information',expanded=True):
             st.dataframe(pd.DataFrame([{'Signal':k,'Value':round(v,6)} for k,v in extra.items()]),hide_index=True)
             st.caption('Depth: +/- 10 basis points; CVD in BTC; flow and depth are signed fractions. Kraken comparison and futures metrics are context only. Kraken ticker freshness measures receipt, not exchange event time.')
