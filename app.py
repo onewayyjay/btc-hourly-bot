@@ -1,196 +1,195 @@
-import time
-import requests
+import math
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import accuracy_score, brier_score_loss
 
-st.set_page_config(page_title='BTC Hourly Hybrid V3', layout='centered')
-BASE='https://api.exchange.coinbase.com/products/BTC-USD'
+BASE = 'https://api.exchange.coinbase.com/products/BTC-USD'
 
-@st.cache_data(ttl=60)
+def models(c, price, target, minutes):
+    r = np.log(c).diff().dropna()
+    sigma = float(r.tail(120).std())
+    moves = [float(np.log(c.iloc[-1]/c.iloc[-1-n])) for n in (1,5,15,30,60)]
+    ema9, ema21 = [c.ewm(span=n, adjust=False).mean() for n in (9,21)]
+    votes = [int(np.sign(x)) for x in moves] + [int(np.sign(ema9.iloc[-1]-ema21.iloc[-1]))]
+    score = sum(votes)
+    drift = .25*(.5*moves[1]/5+.3*moves[2]/15+.2*moves[3]/30)
+    projected = price*math.exp(drift*minutes)
+    p = None if sigma<=0 or minutes<=0 else .5*(1+math.erf(math.log(price/target)/(sigma*math.sqrt(minutes)*math.sqrt(2))))
+    return moves, ema9, ema21, score, projected, p, sigma
+
+@st.cache_data(ttl=8, show_spinner=False)
+def fetch():
+    a=requests.get(BASE+'/candles',params={'granularity':60},timeout=10); a.raise_for_status()
+    b=requests.get(BASE+'/ticker',timeout=10); b.raise_for_status()
+    now=pd.Timestamp.now(tz='UTC'); tick=b.json()
+    df=pd.DataFrame(a.json(),columns=['time','low','high','open','close','volume'])
+    df['time']=pd.to_datetime(df.time,unit='s',utc=True)
+    df=df.sort_values('time').drop_duplicates('time').set_index('time')
+    df=df[df.index+pd.Timedelta(minutes=1)<=now]
+    if len(df)<121 or not (df.index.to_series().diff().dropna().tail(120)==pd.Timedelta(minutes=1)).all() or (now-df.index[-1]).total_seconds()>150:
+        raise ValueError('Missing or stale candles')
+    price=float(tick['price'])
+    if abs((now-pd.Timestamp(tick['time'])).total_seconds())>60 or not math.isfinite(price) or price<=0 or not np.isfinite(df.close).all() or (df.close<=0).any():
+        raise ValueError('Invalid or stale prices')
+    return df,price
+
+import json, threading, time, sqlite3, os
+from collections import deque
+import websocket
+
+class Live:
+    def __init__(self):
+        self.lock=threading.Lock(); self.trades=deque(maxlen=30000); self.oracle=None; self.connected_since=0
+        for kind in ('coinbase','oracle'):
+            threading.Thread(target=self.loop,args=(kind,),daemon=True).start()
+    def loop(self,kind):
+        url='wss://ws-feed.exchange.coinbase.com' if kind=='coinbase' else 'wss://ws-live-data.polymarket.com'
+        def opened(ws):
+            if kind=='coinbase':
+                with self.lock: self.trades.clear(); self.connected_since=time.time()
+                ws.send(json.dumps({'type':'subscribe','product_ids':['BTC-USD'],'channels':['matches','heartbeat']}))
+            else:
+                ws.send(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':json.dumps({'symbol':'btc/usd'})}]}))
+        def message(ws,raw):
+            try:
+                d=json.loads(raw)
+                if kind=='coinbase' and d.get('type')=='match' and d.get('product_id')=='BTC-USD':
+                    t=pd.Timestamp(d['time']).timestamp(); p=float(d['price']); q=float(d['size']); side=d['side']
+                    if side not in ('buy','sell') or not all(map(math.isfinite,(t,p,q))) or p<=0 or q<=0: return
+                    with self.lock: self.trades.append((t,p,q,1 if side=='sell' else -1))
+                elif kind=='oracle' and d.get('topic')=='crypto_prices_chainlink':
+                    v=d['payload']; p=float(v['value']); t=float(v['timestamp'])/1000
+                    if v.get('symbol','').lower()=='btc/usd' and p>0 and math.isfinite(p) and math.isfinite(t):
+                        with self.lock:
+                            if self.oracle is None or t>=self.oracle[0]: self.oracle=(t,p)
+            except (ValueError,TypeError,KeyError,AttributeError): pass
+        while True:
+            try:
+                ws=websocket.WebSocketApp(url,on_open=opened,on_message=message)
+                # RTDS requires application-level PING messages.
+                stop=threading.Event()
+                def ping():
+                    while not stop.wait(5):
+                        try:
+                            if ws.sock and ws.sock.connected: ws.send('PING')
+                        except Exception: break
+                if kind=='oracle': threading.Thread(target=ping,daemon=True).start()
+                try: ws.run_forever(ping_interval=20,ping_timeout=10)
+                finally: stop.set()
+            except Exception: pass
+            time.sleep(3)
+    def snapshot(self):
+        now=time.time()
+        with self.lock: trades=list(self.trades); oracle=self.oracle; started=self.connected_since
+        last=trades[-1] if trades else None
+        recent=[x for x in trades if 0<=now-x[0]<=60]
+        flow=None
+        if now-started>=60 and last and 0<=now-last[0]<=10 and len(recent)>=10:
+            total=sum(x[2] for x in recent)
+            if total>0: flow=sum(x[2]*x[3] for x in recent)/total
+        return last,oracle,flow,len(recent)
+
+@st.cache_resource
+def live(): return Live()
+
+@st.cache_data(ttl=30,show_spinner=False)
 def candles():
-    end=pd.Timestamp.now(tz='UTC').floor('5min')
-    rows=[]
-    for i in range(15):
-        b=end-pd.Timedelta(minutes=5*290*i); a=b-pd.Timedelta(minutes=5*290)
-        r=requests.get(BASE+'/candles',params={'start':a.isoformat(),'end':b.isoformat(),'granularity':300},timeout=15)
-        r.raise_for_status(); rows.extend(r.json()); time.sleep(.15)
-    d=pd.DataFrame(rows,columns=['time','low','high','open','close','volume']).drop_duplicates('time')
-    d.index=pd.to_datetime(d.pop('time'),unit='s',utc=True)
-    d=d.sort_index().loc[lambda x:x.index<end].asfreq('5min')
-    # Use completed bars only; index denotes closing time.
-    d.index+=pd.Timedelta(minutes=5)
-    return d
+    a=requests.get(BASE+'/candles',params={'granularity':60},timeout=8); a.raise_for_status()
+    df=pd.DataFrame(a.json(),columns=['time','low','high','open','close','volume'])
+    df['time']=pd.to_datetime(df.time,unit='s',utc=True)
+    df=df.sort_values('time').drop_duplicates('time').set_index('time')
+    now=pd.Timestamp.now(tz='UTC'); df=df[df.index+pd.Timedelta(minutes=1)<=now]
+    if len(df)<121 or (now-df.index[-1]).total_seconds()>150 or not (df.index.to_series().diff().dropna().tail(120)==pd.Timedelta(minutes=1)).all() or not np.isfinite(df.close).all() or (df.close<=0).any(): raise ValueError('Missing or invalid candles')
+    return df
 
-def features(d):
-    c=d.close; r=np.log(c).diff(); delta=c.diff(); gain=delta.clip(lower=0).rolling(14).mean(); loss=(-delta.clip(upper=0)).rolling(14).mean()
-    f=pd.DataFrame(index=d.index)
-    f['r5']=r; f['r15']=np.log(c/c.shift(3)); f['r30']=np.log(c/c.shift(6)); f['r60']=np.log(c/c.shift(12))
-    f['ema']=c.ewm(span=6).mean()/c.ewm(span=18).mean()-1
-    f['rsi']=(gain/(gain+loss).replace(0,np.nan)).fillna(.5)
-    f['volume']=np.log((d.volume+1)/(d.volume.rolling(24).mean()+1))
-    f['vol']=r.rolling(24).std(); f['range']=(d.high-d.low)/c
-    # All trend features use only completed bars at or before the prediction.
-    ema9=c.ewm(span=9,adjust=False).mean(); ema21=c.ewm(span=21,adjust=False).mean(); ema50=c.ewm(span=50,adjust=False).mean()
-    tr=pd.concat([d.high-d.low,(d.high-c.shift()).abs(),(d.low-c.shift()).abs()],axis=1).max(axis=1)
-    atr=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
-    up=d.high.diff(); down=-d.low.diff()
-    plus=100*up.where((up>down)&(up>0),0).ewm(alpha=1/14,adjust=False).mean()/atr.replace(0,np.nan)
-    minus=100*down.where((down>up)&(down>0),0).ewm(alpha=1/14,adjust=False).mean()/atr.replace(0,np.nan)
-    dx=100*(plus-minus).abs()/(plus+minus).replace(0,np.nan)
-    f['adx']=dx.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
-    f['di_balance']=(plus-minus)/100
-    f['ema9_21']=ema9/ema21-1; f['ema21_50']=ema21/ema50-1
-    f['ema_slope']=ema21/ema21.shift(6)-1
-    typical=(d.high+d.low+c)/3
-    vwap=(typical*d.volume).rolling(12).sum()/d.volume.rolling(12).sum().replace(0,np.nan)
-    f['vwap_gap']=c/vwap-1
-    f['high_shift']=d.high.rolling(6).max()/d.high.shift(6).rolling(6).max()-1
-    f['low_shift']=d.low.rolling(6).min()/d.low.shift(6).rolling(6).min()-1
-    f['efficiency']=(c-c.shift(12)).abs()/c.diff().abs().rolling(12).sum().replace(0,np.nan)
-    # Standard recursive Supertrend bands, using trailing ATR.
-    mid=(d.high+d.low)/2; upper=(mid+3*atr).to_numpy(copy=True); lower=(mid-3*atr).to_numpy(copy=True); close=c.to_numpy(); direction=np.full(len(c),np.nan); line=np.full(len(c),np.nan)
-    for i in range(len(c)):
-        if not np.isfinite(upper[i]+lower[i]+close[i]): continue
-        if i==0 or not np.isfinite(direction[i-1]+close[i-1]):
-            direction[i]=1 if close[i]>=mid.iloc[i] else -1
-        else:
-            if close[i-1]<=upper[i-1]: upper[i]=min(upper[i],upper[i-1])
-            if close[i-1]>=lower[i-1]: lower[i]=max(lower[i],lower[i-1])
-            direction[i]=1 if close[i]>upper[i-1] else -1 if close[i]<lower[i-1] else direction[i-1]
-        line[i]=lower[i] if direction[i]>0 else upper[i]
-    f['supertrend']=direction; f['super_gap']=(close-line)/close
-    return f
+def probability(price,target,minutes,sigma,drift=0):
+    if min(price,target,minutes,sigma)<=0: raise ValueError('Invalid model inputs')
+    return .5*(1+math.erf((math.log(price/target)+drift*minutes)/(sigma*math.sqrt(2*minutes))))
 
-M=['r5','r15','r30','r60','ema','rsi','volume']
-S=['distance','vol','range','remaining']
-T=['adx','di_balance','ema9_21','ema21_50','ema_slope','vwap_gap','high_shift','low_shift','efficiency','supertrend','super_gap','remaining']
-ALL=list(dict.fromkeys(M+S+T))
+def predict(c,price,target,minutes,flow):
+    moves,e9,e21,score,_,_,_=models(c,price,target,minutes)
+    r=np.log(c).diff().dropna(); sigma=max(float(r.tail(120).std()),float(r.ewm(span=30).std().iloc[-1]),1e-6)
+    efficiency=abs(float(r.tail(30).sum()))/max(float(r.tail(30).abs().sum()),1e-12)
+    trending=efficiency>=.30
+    drift=float(np.clip(.25*(.5*moves[1]/5+.3*moves[2]/15+.2*moves[3]/30),-sigma*.5,sigma*.5))
+    trend=float(np.clip(.2*math.log(e9.iloc[-1]/e21.iloc[-1])/12,-sigma*.5,sigma*.5))
+    probs={'Statistical':probability(price,target,minutes,sigma),'Momentum':probability(price,target,minutes,sigma,drift),'Trend':probability(price,target,minutes,sigma,trend)}
+    weights={'Statistical':.35 if trending else .65,'Momentum':.30 if trending else .15,'Trend':.25 if trending else .10}
+    if flow is not None:
+        # Flow influence decays: assume only the next 2 minutes are affected.
+        probs['Order flow']=probability(price,target,minutes,sigma,.20*sigma*flow*min(2,minutes)/minutes); weights['Order flow']=.10
+    probs['Hybrid']=sum(probs[k]*v for k,v in weights.items())/sum(weights.values())
+    return probs,efficiency,sigma,score,e9,e21
 
-def dataset(d):
-    f=features(d); c=d.close
-    # Historical hourly contracts: opening reference is the completed close at the hour.
-    hour=f.index.floor('h'); start=c.reindex(hour).to_numpy()
-    finish=c.reindex(hour+pd.Timedelta(hours=1)).to_numpy()
-    f['distance']=np.log(c/start); f['remaining']=(60-f.index.minute)/60
-    f['target']=np.where(np.isfinite(finish), (finish>=start).astype(float),np.nan)
-    f['target']=f.target.where(np.isfinite(start)); f['end']=hour+pd.Timedelta(hours=1)
-    f['future_up']=np.where(np.isfinite(finish), (finish>c.to_numpy()).astype(float),np.nan)
-    return f.replace([np.inf,-np.inf],np.nan)
+DB=os.environ.get('BTC_PAPER_DB','btc_paper_v2.sqlite')
+def db():
+    con=sqlite3.connect(DB,timeout=10)
+    con.execute('CREATE TABLE IF NOT EXISTS forecasts (hour TEXT, bucket INTEGER, model TEXT, p REAL, target REAL, source TEXT, recorded TEXT, outcome INTEGER, PRIMARY KEY(hour,bucket,model,source))')
+    return con
 
-def fit_predict(train,test):
-    ps=[]; models=[]
-    for cols in (M,S,T):
-        model=make_pipeline(StandardScaler(),LogisticRegression(max_iter=1000))
-        model.fit(train[cols],train.target.astype(int)); ps.append(model.predict_proba(test[cols])[:,1]); models.append(model)
-    return ps,models
+def record(hour,bucket,probs,target,source,now):
+    with db() as con:
+        con.executemany('INSERT OR IGNORE INTO forecasts VALUES (?,?,?,?,?,?,?,NULL)',[(hour,bucket,k,v,target,source,now) for k,v in probs.items()])
 
-def adaptive_weight(frame):
-    # Experimental rule fixed before evaluation; not fitted to the holdout.
-    remaining = np.asarray(frame['remaining'], dtype=float) * 60
-    base = np.interp(remaining, [0, 5, 15, 30, 45, 60], [.90, .85, .75, .70, .60, .55])
-    strength = np.abs(np.asarray(frame['r30'])) / np.maximum(np.asarray(frame['vol']) * np.sqrt(6), 1e-8)
-    trend = (np.sign(frame['r15']) == np.sign(frame['r30'])) & (np.sign(frame['r30']) == np.sign(frame['r60']))
-    # Strong aligned moves favor momentum; weak or conflicting trends favor statistics.
-    adjustment = np.where((strength >= 1.5) & trend, -.10, np.where((strength < .6) | ~trend, .08, 0.))
-    # Reduce regime adjustment close to settlement.
-    weight = np.clip(base + adjustment * np.minimum(remaining / 15, 1), .45, .95)
-    return weight, np.where((strength >= 1.5) & trend, 'Strong trend', np.where((strength < .6) | ~trend, 'Choppy / mixed', 'Moderate trend'))
+def history():
+    with db() as con: return pd.read_sql_query('SELECT * FROM forecasts ORDER BY hour DESC,bucket,model',con)
 
-def triple_weights(frame):
-    remaining=frame.remaining.to_numpy()*60
-    stat=np.interp(remaining,[0,5,15,30,45,60],[.90,.85,.75,.65,.60,.60])
-    strong=(frame.adx.to_numpy()>=25)&(frame.efficiency.to_numpy()>=.35)&(np.sign(frame.ema9_21)==np.sign(frame.ema21_50))
-    chop=(frame.adx.to_numpy()<20)|(frame.efficiency.to_numpy()<.20)
-    scale=np.minimum(remaining/15,1)
-    stat=np.clip(stat+np.where(strong,-.20,np.where(chop,.20,0))*scale,.40,.95)
-    trend_share=np.where(strong,.60,.50)
-    trend=(1-stat)*trend_share; momentum=1-stat-trend
-    return np.column_stack([momentum,stat,trend]),np.where(strong,'Strong trend',np.where(chop,'Choppy','Mixed'))
-
-def continuation_model(train, test):
-    # Distinct auxiliary forecast: price at expiration versus snapshot price.
-    a=train.dropna(subset=T+['future_up'])
-    model=make_pipeline(StandardScaler(),LogisticRegression(max_iter=1000))
-    model.fit(a[T],a.future_up.astype(int))
-    return model.predict_proba(test[T])[:,1]
-
-st.title('BTC · 1-hour hybrid predictor V3')
-st.caption('Coinbase BTC-USD proxy • completed 5-minute bars • prediction only')
-if st.button('Refresh market data'): st.cache_data.clear()
-try:
-    d=candles(); response=requests.get(BASE+'/ticker',timeout=10); response.raise_for_status(); spot=float(response.json()['price'])
-    f=dataset(d); now=pd.Timestamp.now(tz='UTC'); start=now.floor('h'); end=start+pd.Timedelta(hours=1)
-    if f.index[-1] < now.floor('5min') or f.index[-1].floor('h')!=start: raise ValueError('Latest completed candle is stale or missing.')
-    ref=float(d.close.get(start,np.nan))
-    if not np.isfinite(ref): raise ValueError('Hourly opening reference unavailable.')
-    target=st.number_input('Contract opening / price to beat (USD)',min_value=1.,value=ref,step=1.,format='%.2f',key='v3_'+str(start))
-    st.caption('Default is Coinbase hourly opening proxy. Enter the exact contract reference if different.')
-    train=f.dropna(subset=ALL+['target']); train=train[train.end<=f.index[-1]]
-    cut=train.index[int(len(train)*.75)].floor('h'); a=train[train.end<=cut]; b=train[train.index>=cut]
-    if len(a)<100 or len(b)<50: raise ValueError('Insufficient historical data.')
-    p,_=fit_predict(a,b); old_w,_=adaptive_weight(b); v2=(1-old_w)*p[0]+old_w*p[1]
-    weights,regimes=triple_weights(b); blend=(weights*np.column_stack(p)).sum(axis=1)
-    future=continuation_model(a,b)
-    latest=f.iloc[[-1]].copy(); latest['distance']=np.log(float(d.close.iloc[-1])/target)
-    # Match training: forecast at last completed 5-minute snapshot, not at live tick.
-    if latest[ALL].isna().any().any(): raise ValueError('Recent candle data has gaps.')
-    live_p,_=fit_predict(train,latest); pm,ps,pt=[float(x[0]) for x in live_p]
-    ww,regime=triple_weights(latest); wm,w,wt=ww[0]; ph=float(ww[0]@np.array([pm,ps,pt]))
-    future_up=float(continuation_model(train,latest)[0])
-    st.metric('Current Coinbase BTC price',f'${spot:,.2f}'); st.write(f'Price to beat: ${target:,.2f} · Minutes remaining: {(end-now).total_seconds()/60:.1f}')
-    st.write(f'Contract ends: {end.tz_convert("America/New_York"):%I:%M %p ET}')
-    st.write(f'**Adaptive weights:** {w:.0%} statistical / {wm:.0%} momentum / {wt:.0%} trend · {regime[0]}')
-    st.caption(f'Prediction snapshot: {latest.index[0].isoformat()} · ${d.close.iloc[-1]:,.2f}. Live price above is display only; model updates on completed candles.')
-    st.caption('Experimental weighting: time remaining and volatility-normalized trend strength.')
-    for name,pv in [('Momentum model',pm),('Statistical model',ps),('Predictive trend model',pt),('Triple hybrid model',ph)]:
-        st.write(f'**{name}:** {pv:.1%} UP / {1-pv:.1%} DOWN'); st.progress(float(pv))
-    st.subheader('Prediction: '+('UP' if ph>=.5 else 'DOWN'))
-    st.write('Model agreement: '+('All three agree' if (pm>=.5)==(ps>=.5)==(pt>=.5) else 'Mixed'))
-    st.write(f'**Trend forecast from snapshot to expiration:** {future_up:.1%} chance of a higher price (raw estimate).')
-    direction=float(latest.ema9_21.iloc[0]); continuation=future_up if direction>0 else 1-future_up
-    if abs(direction)>1e-8 and regime[0]!='Choppy':
-        st.write(f'Estimated directional continuation: {continuation:.1%} · '+('Bullish' if direction>0 else 'Bearish')+' current EMA direction')
-        if continuation<.45: st.warning('Potential reversal / weakening direction; not a guaranteed reversal.')
-    else: st.caption('Choppy or flat direction: continuation label suppressed.')
-    if not ((pm>=.5)==(ps>=.5)==(pt>=.5)) or abs(ph-.5)<.10: st.warning('Weak or conflicting signal — lower confidence; no validated trade signal.')
-    st.caption('Raw model estimates, not calibrated probabilities. All prediction features use completed candles to match historical testing.')
-    st.subheader('Historical holdout test')
-    results=[]
-    candidates={'Momentum':p[0], 'Statistical':p[1], **{f'{int(wt*100)}/{100-int(wt*100)} statistical/momentum':wt*p[1]+(1-wt)*p[0] for wt in (.5,.6,.7,.8,.9)}, 'Adaptive V2':v2, 'Trend predictor':p[2], '60/20/20 triple':.6*p[1]+.2*p[0]+.2*p[2], 'Adaptive V3':blend, '50% probability baseline':np.full(len(b),.5)}
-    for name,v in candidates.items():
-        results.append({'Model':name,'Accuracy':accuracy_score(b.target,v>=.5),'Brier loss':brier_score_loss(b.target,v)})
-    scores=pd.DataFrame(results).sort_values('Brier loss')
-    st.dataframe(scores.style.format({'Accuracy':'{:.1%}','Brier loss':'{:.4f}'}),hide_index=True)
-    st.caption(f'{len(b)} five-minute snapshots across {b.end.nunique()} hourly contracts; snapshots within an hour are correlated. Chronological holdout; no future labels in training. Lower Brier loss is better. Weights are experimental, not selected or validated on an independent final test.')
-    history=pd.DataFrame({'Time UTC':b.index,'Regime':regimes,'Minutes left':b.remaining.to_numpy()*60,'Statistical weight':weights[:,1],'Momentum weight':weights[:,0],'Trend weight':weights[:,2],'UP probability':blend,'Prediction':np.where(blend>=.5,'UP','DOWN'),'Actual':np.where(b.target.to_numpy()==1,'UP','DOWN'),'Correct':(blend>=.5)==b.target.to_numpy()})
-    st.subheader('Trend continuation forecast test')
-    valid=b.future_up.notna().to_numpy()
-    st.write(f'Future price direction accuracy: {accuracy_score(b.future_up[valid],future[valid]>=.5):.1%} · Brier loss: {brier_score_loss(b.future_up[valid],future[valid]):.4f}')
-    st.caption('Auxiliary forecast compares expiration price with snapshot close; separate from the contract opening reference. Flat outcomes count as not higher.')
-    st.subheader('Historical performance by market regime')
-    summary=history.groupby('Regime').agg(Snapshots=('Correct','size'),Accuracy=('Correct','mean')).reset_index()
-    st.dataframe(summary.style.format({'Accuracy':'{:.1%}'}),hide_index=True)
-    st.subheader('Historical prediction tracker')
-    st.caption('Out-of-sample historical predictions, not a record of live trades or Polymarket settlement.')
-    st.dataframe(history.tail(100).iloc[::-1],hide_index=True)
-    st.download_button('Download historical prediction log',history.to_csv(index=False),'btc_v3_history.csv','text/csv')
-    st.subheader('Live session prediction log')
-    if 'v3_live_log' not in st.session_state: st.session_state.v3_live_log=[]
-    if st.button('Record current prediction'):
-        st.session_state.v3_live_log.append({'Time UTC':now.isoformat(),'Expiry UTC':end.isoformat(),'Reference USD':target,'UP probability':ph,'Statistical weight':w,'Momentum weight':wm,'Trend weight':wt,'Prediction':'UP' if ph>=.5 else 'DOWN','Regime':str(regime[0])})
-    if st.session_state.v3_live_log:
-        live=pd.DataFrame(st.session_state.v3_live_log)
-        closes=[d.close.get(pd.Timestamp(t),np.nan) for t in live['Expiry UTC']]
-        live['Coinbase outcome proxy']=np.where(np.isfinite(closes),np.where(np.asarray(closes)>=live['Reference USD'],'UP','DOWN'),'Pending / unavailable')
-        live['Result']=np.where(live['Coinbase outcome proxy']=='Pending / unavailable','Pending / unavailable',np.where(live['Prediction']==live['Coinbase outcome proxy'],'Correct','Incorrect'))
-        st.dataframe(live,hide_index=True)
-        st.download_button('Export live session log',live.to_csv(index=False),'btc_v3_live_log.csv','text/csv')
-    st.caption('Live records are session-only. Export before closing the app. Outcomes are Coinbase proxies, not official settlement.')
-    st.line_chart(d.close.tail(144)); st.warning('Coinbase is not necessarily the settlement feed. No profitability or accuracy guarantee. Research only; no automated orders.')
-except Exception as e:
-    st.error(f'Unable to calculate a prediction: {e}'); st.stop()
+if __name__=='__main__':
+    st.set_page_config(page_title='BTC Hourly Hybrid V2',page_icon='📈')
+    st.title('BTC Hourly Hybrid V2'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    feed=live(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
+    st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
+    source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
+    target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
+    tracking=st.checkbox('Enable paper prediction logging (shared app storage)',value=False)
+    st.caption('One snapshot per model per 5-minute interval. Logs may disappear on cloud restart. Do not enter personal information.')
+    @st.fragment(run_every='2s')
+    def dashboard():
+        now=pd.Timestamp.now(tz='UTC')
+        if now>=end: st.rerun()
+        last,oracle,flow,count=feed.snapshot(); tick=oracle if source.startswith('Chainlink') else last
+        a,b=st.columns(2)
+        seconds=(end-now).total_seconds(); b.metric('Time remaining',f'{int(seconds)//60}:{int(seconds)%60:02d}')
+        if tick is None or not 0<=now.timestamp()-tick[0]<=15:
+            a.metric('Reference price','Unavailable'); st.warning('Selected feed warming up or stale. No prediction. Check connection or explicitly choose proxy.'); return
+        price=tick[1]; a.metric('Reference price',f'${price:,.2f}'); st.caption(f'Feed age: {now.timestamp()-tick[0]:.1f}s • 2-second dashboard refresh')
+        st.write('60-second executed trade imbalance: '+(f'{flow:+.1%} ({count} trades)' if flow is not None else 'warming up / unavailable'))
+        if not target: st.info('Enter the exact target to start predictions.'); return
+        try: df=candles(); c=df.close.astype(float)
+        except (requests.RequestException,ValueError,KeyError,TypeError) as e: st.error(f'Candle data unavailable: {e}'); return
+        now=pd.Timestamp.now(tz='UTC'); seconds=(end-now).total_seconds()
+        if seconds<=0: st.rerun()
+        if not 0<=now.timestamp()-tick[0]<=15: st.warning('Price became stale while loading candles.'); return
+        probs,eff,sigma,score,e9,e21=predict(c,price,target,seconds/60,flow)
+        st.metric('Hybrid direction','UP' if probs['Hybrid']>=.5 else 'DOWN',f"UP model estimate {probs['Hybrid']:.1%}",delta_color='off')
+        st.caption('Not calibrated odds. Adaptive weights are predefined heuristics, not learned.')
+        st.write(f"Regime: {'Trending' if eff>=.30 else 'Mixed / choppy'} | Momentum votes {score:+d}/6 | Volatility {sigma:.3%}/min")
+        st.dataframe(pd.DataFrame([{'Model':k,'Direction':'UP' if p>=.5 else 'DOWN','UP estimate':f'{p:.1%}'} for k,p in probs.items()]),hide_index=True)
+        st.metric('Distance to target',f'${price-target:+,.2f}')
+        if flow is None or abs(probs['Hybrid']-.5)<.1 or len({p>=.5 for p in probs.values()})>1: st.warning('Incomplete or mixed evidence; observation only.')
+        if tracking:
+            try: record(hour.isoformat(),int(seconds//300),probs,target,source,now.isoformat())
+            except sqlite3.Error as e: st.warning(f'Logging unavailable: {e}')
+        chart=pd.DataFrame({'Coinbase close':c,'EMA 9':e9,'EMA 21':e21}).tail(120); st.line_chart(chart)
+        st.caption('Coinbase candles drive trend and volatility. Chainlink spot stream is not an exact reconstruction of settlement averages. Verify official target and result.')
+    dashboard()
+    with st.expander('Paper accuracy tracker'):
+        try:
+            h=history()
+            if h.empty: st.info('No predictions recorded yet.')
+            else:
+                pending=h[(h.outcome.isna()) & (pd.to_datetime(h.hour,utc=True)+pd.Timedelta(hours=1)<=pd.Timestamp.now(tz='UTC'))]
+                if not pending.empty:
+                    market=st.selectbox('Completed hour (UTC)',pending.hour.unique()); result=st.radio('Official resolved outcome',['UP','DOWN'],horizontal=True)
+                    if st.button('Record verified result'):
+                        with db() as con: con.execute('UPDATE forecasts SET outcome=? WHERE hour=? AND outcome IS NULL',(int(result=='UP'),market))
+                        st.rerun()
+                settled=h.dropna(subset=['outcome']).copy()
+                if not settled.empty:
+                    settled['correct']=((settled.p>=.5)==(settled.outcome==1)).astype(float); settled['brier']=(settled.p-settled.outcome)**2
+                    # Separate lead time and source; repeated snapshots within one hour are correlated.
+                    st.dataframe(settled.groupby(['source','bucket','model']).agg(n=('correct','size'),accuracy=('correct','mean'),brier=('brier','mean')).reset_index(),hide_index=True)
+                st.download_button('Export forecast history CSV',h.to_csv(index=False),'btc_forecasts.csv','text/csv')
+                st.caption('Enter official results manually. Bucket is floor(minutes remaining / 5). Compare same source and lead-time bucket; snapshots across buckets are correlated.')
+        except sqlite3.Error as e: st.warning(f'Tracker unavailable: {e}')
