@@ -570,6 +570,8 @@ class AdaptiveFive(SustainedTrend):
                 if desired!=self.pending: self.pending=desired; self.pending_since=now
                 if desired=='NEUTRAL': wait=3 if health=='Weakening' else 6
                 if now-self.pending_since>=wait: change(desired)
+        if self.side=='NEUTRAL' and health=='Healthy': health='Unconfirmed'
+        if self.pending and health=='Healthy': health='Weakening'
         return dict(side=self.side,fast=fast,short=short,primary=primary,broad=broad,score=effective,raw_score=score,structure=structure,label=health+' / '+(', '.join(opposing) or 'monitoring fresh evidence'),health=health,freshness=age,pressure=pressure,duration=now-self.since if self.since is not None else 0,flips=self.flips,changes=self.changes,pending=self.pending,progress=0 if self.pending_since is None else now-self.pending_since,confirm=wait,wait=wait)
 
 
@@ -667,7 +669,7 @@ class RadarFeed:
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed_v391(): return RadarFeed(live_v35())
+def radar_feed_v4(): return RadarFeed(live_v35())
 
 def trend_stage(hist,n,bias):
     if not bias or bias['side']=='NEUTRAL' or not hist: return None
@@ -681,10 +683,58 @@ def trend_stage(hist,n,bias):
     else: stage='Trend maintained / contract unconfirmed'
     return side,stage,bias['fast'],bias['primary'],change
 
+def settlement_read(price, target, remaining, age, sigma, bias):
+    """Current-round experimental estimate; no extrapolation of an unknown next target."""
+    if not all(math.isfinite(x) for x in (price,target,remaining,age,sigma)) or min(price,target,remaining,sigma)<=0 or not 0<=age<=3:
+        return None
+    # Zero-drift baseline; conservative time floor covers feed age and sampling uncertainty.
+    effective=max(remaining, 5)+age
+    scale=max(sigma,.0001)*math.sqrt(effective/60)
+    z=math.log(price/target)/scale
+    prob=.5*(1+math.erf(z/math.sqrt(2)))
+    # Never report certainty; this is a heuristic model, not calibrated odds.
+    prob=max(.01,min(.99,prob))
+    side='UP' if z>0 else 'DOWN' if z<0 else 'NEUTRAL'
+    aligned=bool(bias and bias.get('side')==side and not bias.get('pending') and bias.get('health','Healthy')=='Healthy')
+    opposite=bool(bias and bias.get('side') not in (side,'NEUTRAL'))
+    health='Mixed / near target' if abs(z)<1 else 'Trend conflicts with settlement' if opposite else 'Aligned / larger cushion' if aligned and abs(z)>=2 else 'Cushion present / unconfirmed trend'
+    return dict(side=side,p=prob,z=z,health=health,delta=price-target,scale=scale)
+
+
+def settlement_panel(radar,n,now,bias):
+    start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min')
+    end=start.timestamp()+60*n
+    st.markdown('**Current-round settlement outlook**')
+    target=st.number_input(f'Official price to beat · {n}m',min_value=0.,value=0.,step=.01,format='%.2f',key=f'settle_target_{n}_{int(start.timestamp())}')
+    with radar.feed.lock: oracle=radar.feed.oracle
+    if not target:
+        st.caption('Enter this round’s exact official target. Resets each round.'); return
+    if not oracle or not 0<=now-oracle[0]<=3:
+        st.warning('Fresh Chainlink reference unavailable; no settlement estimate.'); return
+    data,_=radar.bg.get('candles',90)
+    if data is None:
+        st.caption('Waiting for historical volatility.'); return
+    df,source=data
+    r=np.log(df.close).diff().dropna()
+    if len(r)<30: return
+    sigma=max(float(r.tail(30).std()),float(r.tail(120).std()))
+    result=settlement_read(oracle[1],target,end-now,now-oracle[0],sigma,bias)
+    if result is None:
+        st.caption('Settlement inputs unavailable or invalid.'); return
+    st.metric('Current round direction',result['side'] if abs(result['z'])>=1 else 'NEUTRAL / close to target')
+    st.write(result['health'])
+    st.caption(f"Reference ${oracle[1]:,.2f} • target gap ${result['delta']:+,.2f} • {max(0,int(end-now))}s remaining • feed age {now-oracle[0]:.1f}s")
+    st.caption(f"Experimental zero-drift UP estimate {result['p']:.1%} • cushion {result['z']:+.2f} volatility units • volatility source {source}. Not calibrated; verify official market rules and feed.")
+    # One fixed lead-time sample per round, independent of next-round trials.
+    if 5<end-now<=15:
+        trials=st.session_state.setdefault('settlement_v4_trials',{})
+        key=f'{n}:{int(start.timestamp())}'
+        trials.setdefault(key,dict(market_minutes=n,start=start.isoformat(),end=end,lead=end-now,target=target,reference=oracle[1],p_up=result['p'],direction=result['side'] if abs(result['z'])>=1 else 'NEUTRAL',trend=bias['side'] if bias else 'Unavailable',health=result['health'],outcome='Unresolved'))
+
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
-    radar=radar_feed_v391()
+    radar=radar_feed_v4()
     if 'radar_positions' not in st.session_state: st.session_state.radar_positions=[]
     if 'trend_trials391' not in st.session_state: st.session_state.trend_trials391={}
     shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
@@ -700,7 +750,7 @@ def radar_panel():
             bias=radar.next_bias(n,now)
             st.caption('Next round starts '+start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET'))
             if bias:
-                st.metric('Sustained trend / next-round outlook',bias['side'])
+                st.metric('Underlying trend / next-round directional outlook',bias['side'])
                 st.write(bias['label'])
                 if n==5 and 5<start.timestamp()-now<=15 and bias.get('baseline') is not None:
                     key=str(start)
@@ -712,6 +762,7 @@ def radar_panel():
                     st.caption(f"V3.8 comparison: {bias.get('baseline') or 'Warming up'} | Fresh evidence age: {bias['freshness']:.0f}s | Pressure: {bias['pressure'] if bias['pressure'] is not None else 'Unavailable'}")
                 if bias['pending']: st.caption(f"Pending {bias['pending']} • {bias['progress']:.0f}/{bias.get('wait',bias['confirm']*(2 if bias['pending']=='NEUTRAL' else 1))}s confirmation")
             else: st.caption('Sustained trend: warming up, missing history or stale BTC data')
+            settlement_panel(radar,n,now,bias)
             row=rows.get(n)
             if not row: st.caption("Current contract: "+errors.get(n,'Discovering market / warming up')); continue
             m,books,hist=row
@@ -729,6 +780,18 @@ def radar_panel():
                     positions.append(dict(slug=m['slug'],n=n,side=s,entry=b['ask'],shares=shares,fee=fee,end=m['end'],status='Open',time=now))
             if len(hist)>1:
                 chart=pd.DataFrame(hist,columns=['time','BTC','UP','DOWN']); chart['time']=pd.to_datetime(chart.time,unit='s',utc=True); st.line_chart(chart.set_index('time')[['UP','DOWN']]*100)
+        st.markdown('### Current-round settlement trials')
+        trials4=st.session_state.get('settlement_v4_trials',{})
+        for key,r in list(trials4.items())[-20:]:
+            if now>=r['end']:
+                r['outcome']=st.selectbox(f"{r['market_minutes']}m | {r['start']} | {r['direction']}",['Unresolved','UP','DOWN'],index=['Unresolved','UP','DOWN'].index(r['outcome']),key='settle4'+key)
+        if trials4:
+            resolved=[r for r in trials4.values() if r['outcome']!='Unresolved']
+            for n4 in (5,15,60):
+                rr=[r for r in resolved if r['market_minutes']==n4]; directional=[r for r in rr if r['direction']!='NEUTRAL']
+                if rr: st.caption(f"{n4}m: {sum(r['direction']==r['outcome'] for r in directional)}/{len(directional)} directional correct; {len(rr)-len(directional)} neutral; Brier {sum((r['p_up']-int(r['outcome']=='UP'))**2 for r in rr)/len(rr):.3f}")
+            st.download_button('Export current-round trials CSV',pd.DataFrame(list(trials4.values())).to_csv(index=False),'settlement_v4.csv','text/csv')
+        st.caption('One snapshot 5–15 seconds before close, while dashboard is active. Enter official outcomes manually; session storage only.')
         st.markdown('### Paired 5-minute next-round trials')
         trials=st.session_state.trend_trials391
         for key,r in list(trials.items())[-20:]:
@@ -764,8 +827,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V3.9.2',page_icon='📈')
-    st.title('BTC Hybrid V3.9.2'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V4.0',page_icon='📈')
+    st.title('BTC Hybrid V4.0'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly settlement predictor')
