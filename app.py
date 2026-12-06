@@ -479,26 +479,85 @@ def read_book(token):
     if not 0<bid<=ask<1 or not all(math.isfinite(x) for x in (bs,az)): raise ValueError('Invalid book')
     return dict(bid=bid,ask=ask,bs=bs,az=az,ts=ts)
 
-def next_round_bias(hist,n,now):
-    # Independent underlying-price observations; no expiring contract quotes.
-    short,long={5:(10,30),15:(20,60),60:(30,120)}[n]
+TREND_WINDOWS={5:(15,60,180,300,10),15:(30,180,600,900,30),60:(60,300,1800,3600,60)}
+
+class SustainedTrend:
+    """Independent persistent underlying-price bias. Scores are not probabilities."""
+    def __init__(self):
+        self.side='NEUTRAL'; self.since=None; self.pending=None; self.pending_since=None
+        self.last=None; self.flips=0; self.changes=0; self.last_direction=None
+    def update(self, now, moves, structure):
+        fast,short,primary,broad=moves
+        # Deadband in bps; longer horizons dominate, fast move is diagnostic only.
+        def vote(v, threshold): return 1 if v>=threshold else -1 if v<=-threshold else 0
+        score=.20*vote(short,2)+.45*vote(primary,3)+.25*vote(broad,4)+.10*structure
+        desired='UP' if score>=.55 else 'DOWN' if score<=-.55 else 'NEUTRAL'
+        confirm=self.confirm
+        if self.last is None or now-self.last>4:
+            self.pending=None; self.pending_since=None
+            if self.last is not None:
+                self.side='NEUTRAL'; self.since=now
+        self.last=now
+        if desired==self.side:
+            self.pending=None; self.pending_since=None
+        else:
+            if desired!=self.pending:
+                self.pending=desired; self.pending_since=now
+            # Neutral needs sustained loss of agreement, not one noisy tick.
+            wait=confirm if desired!='NEUTRAL' else confirm*2
+            if now-self.pending_since>=wait:
+                self.side=desired; self.since=now; self.changes+=1
+                if desired!='NEUTRAL':
+                    if self.last_direction and self.last_direction!=desired: self.flips+=1
+                    self.last_direction=desired
+                self.pending=None; self.pending_since=None
+        sign=1 if self.side=='UP' else -1 if self.side=='DOWN' else 0
+        if self.side=='NEUTRAL': label='Uncertain / awaiting confirmation'
+        elif self.pending and self.pending!=self.side: label='Potential reversal / weakening' if self.pending!='NEUTRAL' else 'Trend weakening'
+        elif sign*fast< -1: label='Countertrend pullback (not confirmed reversal)'
+        else: label='Trend maintained'
+        return dict(side=self.side,fast=fast,short=short,primary=primary,broad=broad,score=score,structure=structure,label=label,duration=now-self.since if self.since is not None else 0,flips=self.flips,changes=self.changes,pending=self.pending,progress=0 if self.pending_since is None else now-self.pending_since,confirm=confirm)
+
+
+def sustained_features(hist, candles_data,n,now):
+    fast,short,primary,broad,_=TREND_WINDOWS[n]
     if not hist or not 0<=now-hist[-1][0]<=4: return None
     t,p=hist[-1]
+    # Use only uninterrupted recent live samples; historical Coinbase closes seed
+    # longer windows on startup. No cross-exchange price splice.
+    i=len(hist)-1
+    while i>0 and 0<hist[i][0]-hist[i-1][0]<=4: i-=1
+    live=hist[i:]; historical=[]
+    if candles_data is not None and candles_data[1]=='Coinbase Exchange':
+        df=candles_data[0]
+        historical=[(idx.timestamp()+60,float(row.close)) for idx,row in df.iterrows() if idx.timestamp()+60<=t]
+        if not historical or t-historical[-1][0]>150: historical=[]
+        elif live[0][0]-historical[-1][0]>150: historical=[]
     def prior(w):
-        return next((x for x in reversed(hist) if w<=t-x[0]<=w+4),None)
-    a,b=prior(short),prior(long)
-    if not a or not b: return None
-    recent=[x for x in hist if x[0]>=b[0]]
-    if any(y[0]-x[0]>4 for x,y in zip(recent,recent[1:])): return None
-    fast=10000*(p/a[1]-1); slow=10000*(p/b[1]-1)
-    if fast>=1 and slow>=1: side='UP'
-    elif fast<=-1 and slow<=-1: side='DOWN'
-    else: side='MIXED'
-    return side,fast,slow
+        target=t-w
+        for ts,price in reversed(live):
+            if ts<=target: return price if target-ts<=4 else None
+        if w<60: return None
+        for ts,price in reversed(historical):
+            if ts<=target: return price if target-ts<=65 else None
+        return None
+    refs=[prior(w) for w in (fast,short,primary,broad)]
+    if any(x is None or x<=0 for x in refs): return None
+    moves=[10000*(p/x-1) for x in refs]
+    # Completed candle swing proxy: compare nonoverlapping blocks of highs/lows.
+    structure=0
+    if historical:
+        df=candles_data[0]; k={5:1,15:3,60:10}[n]
+        if len(df)>=2*k:
+            a,b=df.iloc[-2*k:-k],df.iloc[-k:]
+            if b.high.max()>a.high.max() and b.low.min()>a.low.min(): structure=1
+            elif b.high.max()<a.high.max() and b.low.min()<a.low.min(): structure=-1
+    return moves,structure
 
 class RadarFeed:
     def __init__(self,feed):
-        self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}; self.btc_history=deque(maxlen=600)
+        self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}; self.btc_history=deque(maxlen=3900); self.trend_results={}; self.trend_states={n:SustainedTrend() for n in TREND_WINDOWS}; self.bg=background_v35()
+        for n,state in self.trend_states.items(): state.confirm=TREND_WINDOWS[n][-1]
         threading.Thread(target=self.sample_btc,daemon=True).start()
         for n in (5,15,60): threading.Thread(target=self.run,args=(n,),daemon=True).start()
     def sample_btc(self):
@@ -509,13 +568,19 @@ class RadarFeed:
                     last=self.feed.trades[-1] if self.feed.trades else None
                 if last and 0<=now-last[0]<=4 and math.isfinite(last[1]) and last[1]>0:
                     with self.lock:
-                        self.btc_history.append((now,last[1]))
+                        self.btc_history.append((now,last[1])); hist=list(self.btc_history)
+                    candles_data,_=self.bg.get('candles',90)
+                    results={}
+                    for n,state in self.trend_states.items():
+                        features=sustained_features(hist,candles_data,n,now)
+                        if features is not None: results[n]=(now,state.update(now,*features))
+                    with self.lock: self.trend_results=results
             except Exception:
                 pass
             time.sleep(1)
     def next_bias(self,n,now):
-        with self.lock: hist=list(self.btc_history)
-        return next_round_bias(hist,n,now)
+        with self.lock: result=self.trend_results.get(n)
+        return result[1] if result and 0<=now-result[0]<=4 else None
     def run(self,n):
         market=None; hist=deque(maxlen=2400); retry=0
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -541,30 +606,24 @@ class RadarFeed:
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed_v37(): return RadarFeed(live_v35())
+def radar_feed_v38(): return RadarFeed(live_v35())
 
-def trend_stage(hist,n):
-    # Two time horizons, using only observations available at the evaluation time.
-    if not hist: return None
-    t,btc,u,d=hist[-1]; short,long={5:(10,30),15:(20,60),60:(30,120)}[n]
-    def prior(s):
-        return next((x for x in reversed(hist) if x[0]<=t-s and t-x[0]<=s+6),None)
-    a,b=prior(short),prior(long)
-    if not a or not b or any(x[1] is None for x in (a,b,hist[-1])): return None
-    fast=(btc/a[1]-1)*10000; slow=(btc/b[1]-1)*10000
-    sign=1 if fast>0 else -1; side='up' if sign>0 else 'down'; j=2 if sign>0 else 3
-    change=hist[-1][j]-a[j]; long_change=hist[-1][j]-b[j]
-    if abs(fast)<1 or change<.01: stage='Mixed / no confirmation'
-    elif sign*slow<0: stage='Emerging / countertrend'
-    elif change/short>long_change/long and change>=.02: stage='Accelerating'
-    elif long_change>=.02: stage='Established'
-    else: stage='Emerging'
-    return side,stage,fast,slow,change
+def trend_stage(hist,n,bias):
+    if not bias or bias['side']=='NEUTRAL' or not hist: return None
+    side=bias['side'].lower(); j=2 if side=='up' else 3
+    t=hist[-1][0]; window=TREND_WINDOWS[n][0]
+    a=next((x for x in reversed(hist) if window<=t-x[0]<=window+6),None)
+    if not a: return None
+    change=hist[-1][j]-a[j]; sign=1 if side=='up' else -1
+    if bias['pending'] or sign*bias['fast']< -1: stage='Pullback / weakening — no confirmation'
+    elif change>=.02 and sign*bias['fast']>1: stage='Contract momentum aligned'
+    else: stage='Trend maintained / contract unconfirmed'
+    return side,stage,bias['fast'],bias['primary'],change
 
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
-    radar=radar_feed_v37()
+    radar=radar_feed_v38()
     if 'radar_positions' not in st.session_state: st.session_state.radar_positions=[]
     shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
     fee=st.number_input('Assumed total round-trip fee per share ($)',min_value=0.,max_value=1.,value=.02,step=.01,format='%.3f')
@@ -579,20 +638,23 @@ def radar_panel():
             bias=radar.next_bias(n,now)
             st.caption('Next round starts '+start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET'))
             if bias:
-                side,fast,slow=bias
-                st.metric('Next-round directional outlook',side)
-                st.caption(f'Coinbase BTC momentum: {fast:+.1f} / {slow:+.1f} bps (short / long). Experimental continuation heuristic, not calibrated settlement odds.')
-            else: st.caption('Next-round outlook: warming up or stale underlying BTC data')
+                st.metric('Sustained trend / next-round outlook',bias['side'])
+                st.write(bias['label'])
+                st.caption(f"Immediate {bias['fast']:+.1f} | short {bias['short']:+.1f} | primary {bias['primary']:+.1f} | broader {bias['broad']:+.1f} bps")
+                st.caption(f"Trend age {int(bias['duration'])}s • agreement score {bias['score']:+.2f} (not probability) • direction flips {bias['flips']} • state changes {bias['changes']}")
+                st.caption('Completed-candle structure: '+({1:'Higher highs/lows',-1:'Lower highs/lows',0:'Mixed / unavailable'}[bias['structure']]))
+                if bias['pending']: st.caption(f"Pending {bias['pending']} • {bias['progress']:.0f}/{bias['confirm']*(2 if bias['pending']=='NEUTRAL' else 1)}s confirmation")
+            else: st.caption('Sustained trend: warming up, missing history or stale BTC data')
             row=rows.get(n)
             if not row: st.caption("Current contract: "+errors.get(n,'Discovering market / warming up')); continue
             m,books,hist=row
             if now>=m['end'] or any(not 0<=now-b['ts']<=15 for b in books.values()): st.warning('Expired or stale quotes'); continue
             st.caption(f"{m['slug']} • {int(m['end']-now)} seconds remaining")
-            trend=trend_stage(hist,n)
+            trend=trend_stage(hist,n,bias)
             if trend:
                 side,stage,fast,slow,change=trend
                 st.write(f'{side.upper()} bias | {stage} | BTC short move {fast:+.1f} bps | contract midpoint move {change*100:+.1f}¢')
-                if low<=books[side]['ask']*100<=high and stage!='Mixed / no confirmation': st.info('Low-price observation band + directional confirmation (experimental).')
+                if low<=books[side]['ask']*100<=high and stage=='Contract momentum aligned': st.info('Low-price observation band + directional confirmation (experimental).')
             else: st.caption('Collecting uninterrupted trend history')
             for s,b in books.items():
                 st.write(f"{s.upper()} bid {b['bid']*100:.1f}¢ | ask {b['ask']*100:.1f}¢ | spread {(b['ask']-b['bid'])*100:.1f}¢ | top size {b['az']:.1f} shares")
@@ -624,8 +686,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V3.7',page_icon='📈')
-    st.title('BTC Hybrid V3.7'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V3.8',page_icon='📈')
+    st.title('BTC Hybrid V3.8'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly settlement predictor')
