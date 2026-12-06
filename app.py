@@ -38,7 +38,7 @@ import json, threading, time, sqlite3, os
 from collections import deque
 import websocket
 
-class Live:
+class LiveV31:
     def __init__(self):
         self.lock=threading.Lock(); self.trades=deque(maxlen=30000); self.oracle=None; self.connected_since=0; self.bids={}; self.asks={}; self.book_time=0; self.book_ready=False
         for kind in ('coinbase','oracle'):
@@ -125,7 +125,7 @@ class Live:
         return last,oracle,flow,len(recent)
 
 @st.cache_resource
-def live(): return Live()
+def live_v31(): return LiveV31()
 
 def validate_candles(rows, now):
     df=pd.DataFrame(rows,columns=['time','low','high','open','close','volume'])
@@ -163,7 +163,7 @@ def candles():
     except (requests.RequestException,ValueError,TypeError,KeyError,StopIteration,IndexError) as e: errors.append(f'Kraken: {e}')
     raise ValueError(' | '.join(errors))
 
-class Background:
+class BackgroundV31:
     def __init__(self):
         self.lock=threading.Lock(); self.data={}; self.errors={}
         for key,fn,interval in [('candles',candles,20),('kraken',kraken_spot,3),('futures',futures,30)]:
@@ -197,7 +197,7 @@ def futures():
     return {k:float(x[k]) for k in ('openInterest','fundingRate','markPrice') if x.get(k) is not None and math.isfinite(float(x[k]))}
 
 @st.cache_resource
-def background(): return Background()
+def background_v31(): return BackgroundV31()
 
 def enhanced(c,df,price,target,minutes,flow,extra):
     probs,eff,sigma,score,e9,e21=predict(c,price,target,minutes,flow)
@@ -252,9 +252,9 @@ def history():
     with db() as con: return pd.read_sql_query('SELECT * FROM forecasts ORDER BY hour DESC,bucket,model',con)
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hourly Hybrid V3',page_icon='📈')
-    st.title('BTC Hourly Hybrid V3'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
-    feed=live(); bg=background(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
+    st.set_page_config(page_title='BTC Hourly Hybrid V3.1',page_icon='📈')
+    st.title('BTC Hourly Hybrid V3.1'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    feed=live_v31(); bg=background_v31(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
     st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
     source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
     target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
@@ -282,6 +282,9 @@ if __name__=='__main__':
         if now.timestamp()-df.index[-1].timestamp()>150: st.warning('Historical candles became stale.'); return
         price=tick[1]; a.metric('Reference price',f'${price:,.2f}'); b.metric('Time remaining',f'{int(seconds)//60}:{int(seconds)%60:02d}')
         st.caption('Historical candle source: '+candle_source)
+        if not callable(getattr(feed, "extras", None)):
+            st.error("Incompatible cached live feed. Reboot the app to load V3.1.")
+            return
         extra=feed.extras()
         spot,spot_error=bg.get('kraken',12); fut,fut_error=bg.get('futures',90)
         if spot is not None and last and 0<=now.timestamp()-last[0]<=10: extra['kraken_coinbase_basis_bps']=(spot/last[1]-1)*10000
