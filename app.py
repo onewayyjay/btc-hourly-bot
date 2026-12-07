@@ -1637,6 +1637,7 @@ def countdown_status592(window,end,now,invalid=False):
 
 
 MIN_TREND_MOVE = 0.10  # absolute probability movement: 10 percentage points
+MIN_TREND_SECONDS = 10.0  # minimum modeled entry-to-peak duration
 
 def trend_legs60(batch):
     """Ordered material endpoint moves, not cumulative uncertainty extrema."""
@@ -1663,7 +1664,7 @@ def trend_legs60(batch):
         t,p=points[a]; u,q=points[b]; side='UP' if q>p else 'DOWN'
         entry=p if side=='UP' else 1-p; exit=q if side=='UP' else 1-q
         # Midpoint forecasts are not executable ask/bid estimates.
-        if exit-entry >= MIN_TREND_MOVE - 1e-9:
+        if exit-entry >= MIN_TREND_MOVE - 1e-9 and u-t >= MIN_TREND_SECONDS:
             legs.append(dict(side=side,entry=entry,exit=exit,entry_window=window(a),exit_window=window(b),start=t,finish=u))
     return legs
 
@@ -1672,17 +1673,17 @@ def trend_cards60(batch,now,invalid=False):
     from html import escape
     legs=trend_legs60(batch); cards=[]
     if not legs:
-        st.caption('No projected movement of at least 10 percentage points · scanning continues.')
+        st.caption('No projected trend meeting both 10 percentage points and 10 seconds · scanning continues.')
     for i in range(len(legs)):
         r=legs[i]; color='#16a34a' if r['side']=='UP' else '#dc2626'
         status=countdown_status592(r['entry_window'],batch['end'],now,invalid)
         peakstatus=countdown_status592(r['exit_window'],batch['end'],now,invalid)
-        cards.append(f'''<div style="border:1px solid rgba(128,128,128,.35);border-radius:12px;padding:12px;min-height:190px;box-sizing:border-box;font-variant-numeric:tabular-nums"><strong>Predicted trend #{i+1} · <span style="color:{color}">{r['side']}</span></strong><div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px"><div><small>Paper entry midpoint</small><div style="font-size:30px;font-weight:700">{r['entry']:.1%}</div><small>Entry · countdown</small><div style="font-weight:650">{countdown_label592(r['entry_window'])}</div><small>{escape(status)}</small></div><div><small>Paper cash-out midpoint</small><div style="font-size:30px;font-weight:700">{r['exit']:.1%}</div><small>Peak · countdown</small><div style="font-weight:650">{countdown_label592(r['exit_window'])}</div><small>{escape(peakstatus)}</small></div></div><div style="margin-top:8px;font-size:13px">Projected move +{(r['exit']-r['entry'])*100:.1f} pp · endpoint separation {r['finish']-r['start']:.0f}s</div></div>''')
+        cards.append(f'''<div style="border:1px solid rgba(128,128,128,.35);border-radius:12px;padding:12px;min-height:190px;box-sizing:border-box;font-variant-numeric:tabular-nums"><strong>Predicted trend #{i+1} · <span style="color:{color}">{r['side']}</span></strong><div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px"><div><small>Paper entry midpoint</small><div style="font-size:30px;font-weight:700">{r['entry']:.1%}</div><small>Entry · countdown</small><div style="font-weight:650">{countdown_label592(r['entry_window'])}</div><small>{escape(status)}</small></div><div><small>Paper cash-out midpoint</small><div style="font-size:30px;font-weight:700">{r['exit']:.1%}</div><small>Peak · countdown</small><div style="font-weight:650">{countdown_label592(r['exit_window'])}</div><small>{escape(peakstatus)}</small></div></div><div style="margin-top:8px;font-size:13px">Projected move +{(r['exit']-r['entry'])*100:.1f} pp · modeled duration {r['finish']-r['start']:.0f}s</div></div>''')
     st.html('<div style="display:grid;gap:8px">'+''.join(cards)+'</div>')
     if batch and batch.get('visual'):
         factors=[r['cal_factor'] for r in batch['visual'] if 'cal_factor' in r]
         if factors: st.caption(f'Movement calibration: {min(factors):.0%}–{max(factors):.0%} of raw projected change · experimental shrinkage, not confidence.')
-    st.caption('Ordered endpoint scenarios, not trained turning-point times. Countdown bins are coarse; midpoint levels exclude spreads and fees. Paper observation only.')
+    st.caption('Minimum modeled duration 10s; endpoint separation does not establish continuous movement or a 10s price hold. Ordered endpoint scenarios, not trained turning-point times. Countdown bins are coarse; midpoint levels exclude spreads and fees. Paper observation only.')
 
 
 def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fresh quotes.', origin_label='Published', batch=None, live_now=None, invalid=False):
@@ -1790,16 +1791,10 @@ def calibrated_prediction601(f,h,records,n,ctx,lead=0,origin='current',learn_sta
 
 def cross_summary59(batch):
     c=(batch or {}).get('ctx'); v=(batch or {}).get('visual',[])
-    moves=[]
-    if batch and v:
-        prev=batch['f']['p']
-        for r in sorted(v,key=lambda r:r['h']):
-            delta=r['pred']-prev
-            if abs(delta)>=.02: moves.append(('Rise' if delta>0 else 'Dip',r['h'],r['pred']))
-            prev=r['pred']
+    moves=[('Rise' if r['side']=='UP' else 'Dip',r['finish']-batch['f']['stamp'],r['exit'] if r['side']=='UP' else 1-r['exit']) for r in trend_legs60(batch)]
     band=c.get('duration_band') if c else None
     duration=(f"{band[0]:.0f}–{band[1]:.0f}s remaining (historical middle 50%)" if band else f"Collecting observations ({c.get('duration_n',0)}/15)" if c else 'Collecting observations')
-    lines=[('Underlying trend', {'UP':'Bullish','DOWN':'Bearish'}.get(c['side'],'Unconfirmed') if c else 'Unconfirmed'),('Trend stage',c['stage'] if c else 'Unavailable'),('Exhaustion warning',('Elevated' if c['opposing'] else 'Not detected') if c else 'Unavailable'),('Projected sequence',' → '.join(x[0] for x in moves[:3]) if moves else 'No material move projected'),('Trend duration history',duration),('Projected endpoint timing',' · '.join(f'{d} {p:.0%} by +{h}s' for d,h,p in moves[:3]) if moves else 'Unavailable')]
+    lines=[('Underlying trend', {'UP':'Bullish','DOWN':'Bearish'}.get(c['side'],'Unconfirmed') if c else 'Unconfirmed'),('Trend stage',c['stage'] if c else 'Unavailable'),('Exhaustion warning',('Elevated' if c['opposing'] else 'Not detected') if c else 'Unavailable'),('Projected sequence',' → '.join(x[0] for x in moves[:3]) if moves else 'No material move projected'),('Trend duration history',duration),('Projected endpoint timing',' · '.join(f'{d} {p:.0%} by +{h:.0f}s' for d,h,p in moves[:3]) if moves else 'Unavailable')]
     from html import escape
     items=''.join(f'<div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:8px;padding:5px 0;border-bottom:1px solid rgba(128,128,128,.12);font-size:14px"><span>{escape(k)}</span><strong style="text-align:right;overflow-wrap:anywhere">{escape(val)}</strong></div>' for k,val in lines)
     st.html('<div style="margin:8px 0;padding:8px;border:1px solid rgba(128,128,128,.25);border-radius:10px">'+items+'</div>')
@@ -1861,7 +1856,7 @@ def price_panel58(radar,row,n,now,data):
                 batch=candidate; rounds[n]=batch; log.append(batch)
                 for r in visual if trend_legs60(batch) else []:
                     pending[(n,end,count,r['h'])]=dict(r,samples=list(r['samples']))
-    st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · minimum 10 pp · no fixed limit")
+    st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · minimum 10 pp / 10s · no fixed limit")
     if log:
         with st.expander('Current-round publication history',expanded=False):
             for old in reversed(log):
@@ -1930,7 +1925,7 @@ def next_price_panel583(radar,row,n,now,start):
                     for r in visual if trend_legs60(batch) else []:
                         baseline=price_prediction58(baseline_anchor,r['h'],[],n)
                         trials[(n,end,count,r['h'])]=dict(r,n=n,slug=row[0]['slug'],begin=begin,last=begin,samples=[],gap=False,baseline_pred=baseline[0],baseline_low=max(.01,baseline[1]-pad),baseline_high=min(.99,baseline[2]+pad))
-    st.caption(f"Opens {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')} · continuous pre-opening scan · {len(history)} updates · minimum 10 pp · no fixed limit")
+    st.caption(f"Opens {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')} · continuous pre-opening scan · {len(history)} updates · minimum 10 pp / 10s · no fixed limit")
     if batch and trend_legs60(batch):
         st.caption(f"Locked forecast · published {begin-batch['created']:.0f}s before opening · projected opening UP {batch['f']['p']:.1%}")
         price_visual581(batch['f'],batch['visual'],begin,n,origin_label='Opening (est.)',batch=batch,live_now=now)
