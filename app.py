@@ -1050,6 +1050,47 @@ def scalp_projection(hist,book,n,side,bias,now,end,shares,fee,low,high,pre=False
     return dict(status=status,change=change,projections=projections,entry_low=entry_low,entry_high=entry_high,net=net,aligned=aligned)
 
 
+def cashout_plan(f, book, bias, now, end, fee, entry=None, peak=None, shares=1, pre=False):
+    # Research-only bid projection; never treat a target as a guaranteed fill.
+    if not f or not bias or not 0 <= now-book['ts'] <= 15 or end <= now or not f['projections']:
+        return None
+    bid, ask = float(book['bid']), float(book['ask'])
+    if not 0 <= bid <= ask <= 1 or book['bs'] < shares or (entry is None and book['az'] < shares) or ask-bid > .04:
+        return None
+    base = ask if entry is None else float(entry)
+    selected = f['projections'][min(2,len(f['projections'])-1)]
+    weakening = not f['aligned'] or f['change'] < -.015 or bool(bias.get('pending'))
+    # Shorter projection when evidence weakens or expiration approaches.
+    if weakening or (not pre and end-now <= 60): selected=f['projections'][0]
+    target=float(selected['bid'])
+    if weakening: target=min(target,bid)
+    lo=min(target,float(selected['lower'])); hi=max(target,min(1.,float(selected['upper'])))
+    if weakening: hi=min(hi,bid); lo=min(lo,hi); target=min(target,hi)
+    review=max(0., base-.04, (float(peak)-.04) if peak is not None else 0.)
+    review=min(1.,review)
+    status='Observe projected bid only'
+    if entry is not None:
+        if end-now<=30: status='Paper exit review — expiry approaching'
+        elif weakening: status='Paper exit review — weakening trend / quote'
+        elif bid<=review: status='Paper exit review — downside / trailing level'
+        elif bid>=target and bid-base-fee>0: status='Paper exit review — dynamic target reached'
+        elif target<=base+fee: status='Paper exit review — projected bid does not cover costs'
+        else: status='Monitor paper position'
+    elif weakening or target<=base+fee: status='No positive projected net opportunity'
+    return dict(target=target,lower=lo,upper=hi,review=review,net=target-base-fee,status=status,horizon=selected['seconds'])
+
+
+def cashout_display(plan, opened=False):
+    if plan is None:
+        st.caption('Cash-out estimate unavailable — insufficient fresh, executable-size quotes / forecast history.'); return
+    st.metric('Estimated cash-out target (bid %)',f"{plan['target']:.1%}")
+    st.caption(f"Illustrative cash-out range: {plan['lower']:.1%}–{plan['upper']:.1%} · horizon {plan['horizon']} sec · projected net {plan['net']*100:+.1f} percentage points after assumed fees")
+    if opened: st.caption(f"Downside / trailing review level: {plan['review']:.1%} (not a guaranteed stop fill)")
+    if 'review' in plan['status'].lower() or plan['status'].startswith('No positive'): st.warning(plan['status'])
+    else: st.caption(plan['status'])
+    st.caption('Dynamic experimental projection, not a fixed profit target or calibrated forecast. No automatic orders.')
+
+
 def scalp_radar_display(row,n,bias,now,shares,fee,low,high,pre=False):
     if not row: return
     market,books,hist=row
@@ -1065,6 +1106,7 @@ def scalp_radar_display(row,n,bias,now,shares,fee,low,high,pre=False):
         if f['entry_low']<=f['entry_high']:
             st.caption(f"Experimental entry observation range: {f['entry_low']:.1%}–{f['entry_high']:.1%}")
         else: st.caption('No entry range after estimated costs and observation limits.')
+        cashout_display(cashout_plan(f,b,bias,now,market['end'],fee,shares=shares,pre=pre))
         st.caption('Projected exit bids (from now, not from opening):')
         st.dataframe(pd.DataFrame([{'Horizon':f"{v['seconds']} sec",'Projected bid':f"{v['bid']:.1%}",'Illustrative range':f"{v['lower']:.1%}–{v['upper']:.1%}"} for v in f['projections']]),hide_index=True,use_container_width=True)
         st.caption(f"Observed midpoint move: {f['change']*100:+.1f} percentage points · estimated net change at selected horizon: {f['net']*100:+.1f} points after assumed fee.")
@@ -1154,6 +1196,9 @@ def radar_panel():
                     st.caption(f"Observed executable-size bid range: {p['trough_bid']*100:.1f}–{p['peak_bid']*100:.1f}% | best/worst paper P/L ${p['observed_best_net']:+.2f} / ${p['observed_worst_net']:+.2f}")
                 position_bias=radar.next_bias(p['n'],now)
                 projection=scalp_projection(row[2],quote,p['n'],p['side'],position_bias,now,p['end'],p['shares'],p['fee'],low,high)
+                plan=cashout_plan(projection,quote,position_bias,now,p['end'],p['fee'],entry=p['entry'],peak=p.get('peak_bid'),shares=p['shares'])
+                cashout_display(plan,opened=True)
+                if plan is not None: p.update(last_cashout_target=plan['target'],last_cashout_low=plan['lower'],last_cashout_high=plan['upper'],last_cashout_review=plan['review'],last_cashout_time=now)
                 if quote['bs']>=p['shares']:
                     gain=quote['bid']-p['entry']-p['fee']
                     if p['end']-now<=30: st.warning('Paper exit review — expiry approaching')
@@ -1174,8 +1219,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V5.5 · 15m / 1h',page_icon='📈')
-    st.title('BTC Hybrid V5.5 · 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V5.6 · 15m / 1h',page_icon='📈')
+    st.title('BTC Hybrid V5.6 · 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly predictor · legacy research only')
