@@ -727,7 +727,7 @@ class OpeningFeed:
         return tick[1:] if tick and tick[0]==(60,int(start.timestamp())) else None
 
 @st.cache_resource
-def opening_feed_v563(): return OpeningFeed()
+def opening_feed_v57(): return OpeningFeed()
 
 def opening_forecast(price,sigma,seconds):
     if not all(math.isfinite(x) for x in (price,sigma,seconds)) or min(price,sigma,seconds)<=0: return None
@@ -736,7 +736,7 @@ def opening_forecast(price,sigma,seconds):
 
 class RadarFeed:
     def __init__(self,feed):
-        self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}; self.btc_history=deque(maxlen=3900); self.trend_results={}; self.upcoming={}; self.upcoming_errors={}; self.trend_states={n:(AdaptiveFive() if n==5 else SustainedTrend()) for n in TREND_WINDOWS}; self.bg=background_v35()
+        self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}; self.btc_history=deque(maxlen=3900); self.offsets57={5:deque(maxlen=120),15:deque(maxlen=120),60:deque(maxlen=120)}; self.trend_results={}; self.upcoming={}; self.upcoming_errors={}; self.trend_states={n:(AdaptiveFive() if n==5 else SustainedTrend()) for n in TREND_WINDOWS}; self.bg=background_v35()
         for n,state in self.trend_states.items(): state.confirm=TREND_WINDOWS[n][-1]
         threading.Thread(target=self.sample_btc,daemon=True).start()
         for n in (5,15,60):
@@ -752,6 +752,13 @@ class RadarFeed:
                 if last and 0<=now-last[0]<=4 and math.isfinite(last[1]) and last[1]>0:
                     with self.lock:
                         self.btc_history.append((now,last[1])); hist=list(self.btc_history)
+                    with self.feed.lock: oracle=self.feed.oracle
+                    if oracle and 0<=now-oracle[0]<=3 and abs(last[0]-oracle[0])<=1:
+                        with self.lock:
+                            for k in (5,15): self.offsets57[k].append((now,oracle[1]-last[1]))
+                    hourly=opening_feed_v57().hourly(pd.Timestamp.fromtimestamp(now,tz="UTC").floor("60min"))
+                    if hourly and 0<=now-hourly[0]<=3 and abs(last[0]-hourly[0])<=1:
+                        with self.lock: self.offsets57[60].append((now,hourly[1]-last[1]))
                     candles_data,_=self.bg.get('candles',90)
                     results={}
                     for n,state in self.trend_states.items():
@@ -822,7 +829,7 @@ class RadarFeed:
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed_v563(): return RadarFeed(live_v44())
+def radar_feed_v57(): return RadarFeed(live_v44())
 
 def trend_stage(hist,n,bias):
     if not bias or bias['side']=='NEUTRAL' or not hist: return None
@@ -858,7 +865,7 @@ def settlement_panel(radar,n,now,bias):
     start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min')
     end=start.timestamp()+60*n
     st.markdown('**Current-round settlement outlook**')
-    opening=opening_feed_v563(); auto,error=opening.get(n,start)
+    opening=opening_feed_v57(); auto,error=opening.get(n,start)
     manual=st.checkbox('Manual target override',key=f'manual42_{n}_{int(start.timestamp())}')
     if auto and not manual:
         target=auto[0]; st.metric('Automatic price to beat',f'${target:,.2f}'); st.caption(auto[1])
@@ -1176,6 +1183,105 @@ def ml5_live(df,start,source):
     clf,reg,_=model; p=float(clf.predict_proba(row)[0,1]); move=float(reg.predict(row)[0]); return p,move,float(row.return5.iloc[0])
 
 
+def opening_precision(price, sigma, lead, hist, now, offset=0., correction=0.):
+    """Shrink recent velocity toward zero; ranges are heuristic."""
+    rates=[]
+    if hist and 0<=now-hist[-1][0]<=4:
+        t,p=hist[-1]
+        for w in (1,3,5,10,30):
+            prior=next((x for x in reversed(hist) if w<=t-x[0]<=w+3),None)
+            if prior and prior[1]>0: rates.append(math.log(p/prior[1])/(t-prior[0]))
+    velocity=float(np.median(rates)) if rates else 0.
+    acceleration=(rates[0]-rates[-1]) if len(rates)>=3 else 0.
+    h=min(lead,30.)
+    drift=float(np.clip((.35*velocity+.10*acceleration)*h,-.65*sigma*math.sqrt(lead/60),.65*sigma*math.sqrt(lead/60)))
+    center=(price+offset)*math.exp(drift)+correction
+    width=max(.01,center*sigma*math.sqrt(max(lead,1)/60))
+    return center,max(.01,center-width),center+width
+
+
+def opening_bias_v57(trials,n,source,lead,now):
+    # One resolved observation per round, comparable source and lead window.
+    unique={}
+    for r in trials.values():
+        if r.get('market_minutes')==n and r.get('source')==source and r.get('actual_open') and r.get('end',now)>=0 and r['end']<now and abs(r.get('lead',999)-lead)<=5 and 'opening_raw57' in r:
+            unique[r['start']]=r
+    rows=list(unique.values())[-60:]
+    if len(rows)<10: return 0.,len(rows)
+    errors=[r['actual_open']-r['opening_raw57'] for r in rows]
+    return float(np.clip(np.median(errors)*.5,-20,20)),len(rows)
+
+
+def stable_target(plan, book, bias, now, end, key, base, fee):
+    """Session-local hysteresis; never retain stale or invalid targets."""
+    store=st.session_state.setdefault('cashout_memory57',{})
+    for k in list(store):
+        if store[k]['end']<=now: store.pop(k,None)
+    if plan is None or not bias or not 0<=now-book['ts']<=15:
+        store.pop(key,None); return plan
+    old=store.get(key); out=dict(plan)
+    invalid=bool(bias.get('pending')) or plan['status'].startswith('No positive') or 'weakening' in plan['status'].lower() or 'downside' in plan['status'].lower() or 'target reached' in plan['status'].lower() or 'does not cover' in plan['status'].lower() or end-now<=60
+    if invalid:
+        store.pop(key,None); out['memory']='Reassessed / invalidated'; return out
+    if old and old['side']==bias.get('side') and book['bid']<old['plan']['target'] and now-old['time']<30 and abs(plan['target']-old['plan']['target'])<.06 and book['bid']>=old['bid']-.04 and old['plan']['target']>base+fee:
+        for k in ('target','lower','upper'): out[k]=old['plan'][k]
+        out['net']=out['target']-base-fee; out['memory']='Maintained'; return out
+    out['memory']='New / refreshed'; store[key]=dict(plan=out.copy(),time=now,end=end,side=bias.get('side'),bid=book['bid']); return out
+
+
+def movement_scenarios(row,n,bias,now,shares,fee,settlement=None):
+    """Conditional bid/ask scenarios, not predicted turning-point timestamps."""
+    if not row or not bias or bias.get('side') not in ('UP','DOWN') or bias.get('pending'): return []
+    market,books,hist=row; side=bias['side'].lower(); b=books[side]; j=2 if side=='up' else 3
+    h={5:90,15:240,60:600}[n]; remaining=market['end']-now
+    if remaining<60 or not 0<=now-b['ts']<=15 or b['bs']<shares or b['az']<shares or b['ask']-b['bid']>.04: return []
+    recent=[x for x in hist if 0<=now-x[0]<=min(h,180)]
+    if len(recent)<8 or recent[-1][0]-recent[0][0]<20 or any(y[0]-x[0]>12 for x,y in zip(recent,recent[1:])): return []
+    if settlement and settlement['side'] not in (side.upper(),'NEUTRAL'): return []
+    sign=1 if side=='up' else -1
+    if sign*float(bias.get('primary') or 0)<=0 or sign*float(bias.get('broad') or 0)<=0: return []
+    vals=np.array([x[j] for x in recent]); mid=(b['bid']+b['ask'])/2; spread=b['ask']-b['bid']
+    swing=float(np.quantile(vals,.9)-np.quantile(vals,.1))
+    if swing<.015: return []
+    dip=float(np.clip(mid-.5*swing+spread/2,.01,.99)); recovery=float(np.clip(mid+.65*swing-spread/2,.01,.99))
+    if recovery-dip-fee<.02: return []
+    out=[dict(side=side.upper(),dip=dip,target=recovery,horizon=min(h,int(remaining)),settlement=settlement['side'] if settlement else 'Unverified',kind='Conditional pullback / recovery')]
+    return out
+
+
+def scenario_panel(radar,row,n,bias,now,shares,fee,data):
+    settlement=None
+    if row and data:
+        start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min')
+        opening=opening_feed_v57(); target,_=opening.get(n,start)
+        with radar.feed.lock: tick=radar.feed.oracle
+        if n==60: tick=opening.hourly(start)
+        if target and tick and 0<=now-tick[0]<=3:
+            sigma=float(np.log(data[0].close).diff().dropna().tail(60).std())
+            settlement=settlement_read(tick[1],target[0],row[0]['end']-now,now-tick[0],sigma,bias)
+    scenarios=movement_scenarios(row,n,bias,now,shares,fee,settlement)
+    if not scenarios: st.caption('No supported major-movement scenario; waiting for aligned structure and fresh quotes.'); return
+    m=scenarios[0]
+    records=st.session_state.setdefault('movement_trials57',{})
+    key=row[0]['slug']+':'+m['side']
+    m=records.setdefault(key,dict(m,created=now,end=row[0]['end'],shares=shares,fee=fee,dip_seen=None,recovery_seen=None))
+    if now>=m['created']+m['horizon']:
+        st.caption('Scenario observation window completed; no new scenario for this side.'); return
+    st.write(f"{m['side']} · {m['kind']}")
+    st.caption(f"Anticipated dip ask: {m['dip']:.1%} · recovery bid: {m['target']:.1%} · {max(0,int(m['created']+m['horizon']-now))}s left to observe")
+    st.caption(f"Current settlement: {settlement['side'] if settlement else 'Unverified'} · conditional scenario, not a timed or trained forecast.")
+
+
+def update_movement_trials(rows,now,shares):
+    for key,r in st.session_state.get('movement_trials57',{}).items():
+        if now>min(r['end'],r['created']+r['horizon']): continue
+        for row in rows.values():
+            if key!=row[0]['slug']+':'+r['side']: continue
+            b=row[1][r['side'].lower()]
+            if not 0<=now-b['ts']<=15: continue
+            if r['dip_seen'] is None and b['az']>=r['shares'] and b['ask']<=r['dip']: r['dip_seen']=now-r['created']
+            elif r['dip_seen'] is not None and r['recovery_seen'] is None and b['bs']>=r['shares'] and b['bid']>=r['target']: r['recovery_seen']=now-r['created']
+
 def next_settlement_panel(radar,n,now,bias,start,extra,data):
     st.markdown('**Next-round settlement forecast**')
     now=time.time()
@@ -1197,7 +1303,7 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
         tick=radar.feed.oracle; last=radar.feed.trades[-1] if radar.feed.trades else None
     source='Chainlink'; proxy=False
     if n==60:
-        tick=opening_feed_v563().hourly(start-pd.Timedelta(minutes=n)); source='Binance BTC/USDT snapshot (receipt age)'
+        tick=opening_feed_v57().hourly(start-pd.Timedelta(minutes=n)); source='Binance BTC/USDT snapshot (receipt age)'
     if not tick or not 0<=now-tick[0]<=3:
         if last and 0<=now-last[0]<=3:
             tick=last; proxy=True; source='Coinbase BTC/USD proxy'
@@ -1214,6 +1320,17 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
     else: f=baseline_next_settlement_forecast(tick[1],sigma,lead,n,bias,extra)
     if f is None:
         st.caption('Unavailable: invalid price, volatility or momentum inputs.'); return
+    with radar.lock:
+        hist57=list(radar.btc_history); offsets57=[v for t,v in radar.offsets57[n] if 0<=now-t<=60]
+    offset57=float(np.median(offsets57)) if proxy and len(offsets57)>=5 else 0.
+    source57=source+(' / synchronized' if proxy and len(offsets57)>=5 else '')
+    corr57,count57=opening_bias_v57(st.session_state.get('next51_trials',{}),n,source57,lead,now)
+    raw57,_,_=opening_precision(tick[1],sigma,lead,hist57,now,offset57)
+    op,lo,hi=opening_precision(tick[1],sigma,lead,hist57,now,offset57,corr57)
+    previous=f['opening']; ratio=op/previous
+    f.update(opening_raw57=raw57,opening_previous57=previous,opening=op,open_low=lo,open_high=hi,closing=f['closing']*ratio,close_low=f['close_low']*ratio,close_high=f['close_high']*ratio)
+    f['delta']=f['closing']-op
+    source=source57
     st.metric('Next round settlement direction',f['direction'])
     st.caption(f"Signal strength: {f['strength']} • momentum coverage {f['coverage']:.0%} • directional agreement {f['agreement']:.0%}. Heuristic, not calibrated confidence.")
     st.write(f['health'] + (' · proxy research only' if proxy else ''))
@@ -1222,6 +1339,7 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
     b.metric('Estimated closing',f"${f['closing']:,.2f}",f"${f['delta']:+,.2f} vs open")
     st.caption(f"Illustrative opening range ${f['open_low']:,.2f}–${f['open_high']:,.2f} | closing range ${f['close_low']:,.2f}–${f['close_high']:,.2f}")
     st.caption(f"Experimental UP estimate {f['p_up']:.1%} • {lead:.0f}s to opening • {source} • volatility: {candle_source}. Not calibrated; ranges are not validated prediction intervals.")
+    st.caption(f'Opening precision: offset ${offset57:+.2f} · learned correction ${corr57:+.2f} ({count57} comparable rounds).')
     if proxy: st.warning('Proxy prices may differ from official settlement. Not an official target.')
     ml=None
     if n==5:
@@ -1284,6 +1402,9 @@ def next_trials_panel(now):
                     mae=sum(abs(r[pred]-r['actual_'+k]) for r in matched)/len(matched)
                     base=sum(abs(r['reference']-r['actual_'+k]) for r in matched)/len(matched)
                     st.caption(f'{label} {k} MAE ${mae:.2f} vs unchanged-price baseline ${base:.2f} ({len(matched)} rounds)')
+                    if k=='open':
+                        paired=[r for r in matched if 'opening_previous57' in r]
+                        if paired: st.caption(f'V5.7 vs original opening MAE: ${np.mean([abs(r["opening"]-r["actual_open"]) for r in paired]):.2f} vs ${np.mean([abs(r["opening_previous57"]-r["actual_open"]) for r in paired]):.2f} ({len(paired)} paired rounds)')
     if trials: st.download_button('Export next-round forecast CSV',pd.DataFrame(list(trials.values())).to_csv(index=False),'next_settlement_v51.csv','text/csv')
     st.caption('First available forecast in each 5-second window ending at 30, 15, 10 and 5 seconds remaining, while dashboard is active. Missed windows are not backfilled. Checkpoints within a round are correlated. Enter verified outcomes manually. Session storage only; export before closing.')
 
@@ -1410,7 +1531,8 @@ def scalp_radar_display(row,n,bias,now,shares,fee,low,high,pre=False):
         if f['entry_low']<=f['entry_high']:
             st.caption(f"Experimental entry observation range: {f['entry_low']:.1%}–{f['entry_high']:.1%}")
         else: st.caption('No entry range after estimated costs and observation limits.')
-        cashout_display(cashout_plan(f,b,bias,now,market['end'],fee,shares=shares,pre=pre))
+        plan=cashout_plan(f,b,bias,now,market['end'],fee,shares=shares,pre=pre)
+        cashout_display(stable_target(plan,b,bias,now,market['end'],('compact',market['slug'],side,pre,shares,fee,low,high),b['ask'],fee))
         st.caption('Projected exit bids (from now, not from opening):')
         st.dataframe(pd.DataFrame([{'Horizon':f"{v['seconds']} sec",'Projected bid':f"{v['bid']:.1%}",'Illustrative range':f"{v['lower']:.1%}–{v['upper']:.1%}"} for v in f['projections']]),hide_index=True,use_container_width=True)
         st.caption(f"Observed midpoint move: {f['change']*100:+.1f} percentage points · estimated net change at selected horizon: {f['net']*100:+.1f} points after assumed fee.")
@@ -1426,13 +1548,14 @@ def compact_cashout(row,n,bias,now,shares,fee,low,high,pre=False):
         if fresh:
             f=scalp_projection(row[2],b,n,side,bias,now,row[0]['end'],shares,fee,low,high,pre)
             plan=cashout_plan(f,b,bias,now,row[0]['end'],fee,shares=shares,pre=pre)
+            plan=stable_target(plan,b,bias,now,row[0]['end'],('compact',row[0]['slug'],side,pre,shares,fee,low,high),b['ask'],fee)
         bid=f"{b['bid']:.1%}" if fresh else '—'
         ask=f"{b['ask']:.1%}" if fresh else '—'
         target=f"{plan['target']:.1%}" if plan else '—'
         band=f"{plan['lower']:.1%}–{plan['upper']:.1%}" if plan else '—'
         entry=f"{f['entry_low']:.1%}–{f['entry_high']:.1%}" if f and f['entry_low']<=f['entry_high'] else '—'
         status=f['status'] if f else 'Waiting for fresh quotes / history'
-        review=plan['status'] if plan else 'Cash-out estimate unavailable'
+        review=(plan['status']+' · '+plan.get('memory','')) if plan else 'Cash-out estimate unavailable'
         cells.append(f"""<div style="min-width:0;border:1px solid rgba(128,128,128,.35);border-radius:12px;padding:10px;box-sizing:border-box;height:245px;overflow:hidden;font-variant-numeric:tabular-nums">
         <div style="font-weight:700">{side.upper()}</div><div style="font-size:12px;opacity:.8">Bid / ask</div><div style="font-size:17px;font-weight:600">{bid} / {ask}</div>
         <div style="font-size:12px;opacity:.8;margin-top:7px">Est. cash-out bid</div><div style="font-size:27px;font-weight:700">{target}</div>
@@ -1444,7 +1567,7 @@ def compact_cashout(row,n,bias,now,shares,fee,low,high,pre=False):
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
-    radar=radar_feed_v563()
+    radar=radar_feed_v57()
     if 'radar_positions54' not in st.session_state: st.session_state.radar_positions54=[]
     with st.expander("Paper research settings",expanded=False):
         shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
@@ -1453,6 +1576,11 @@ def radar_panel():
     @st.fragment(run_every='2s')
     def show():
         rows,errors=radar.get(); upcoming,upcoming_errors=radar.get_upcoming(); now=time.time(); positions=st.session_state.radar_positions54
+        update_movement_trials(rows,now,shares)
+        for r in st.session_state.get('next51_trials',{}).values():
+            if not r.get('actual_open') and now>=pd.Timestamp(r['start']).timestamp():
+                target,_=opening_feed_v57().get(r['market_minutes'],pd.Timestamp(r['start']))
+                if target: r['actual_open']=target[0]
         forecast_data,_=radar.bg.get('candles',90)
         forecast_extra=radar.feed.extras()
         if forecast_data is not None: forecast_extra.update(forecast_chart(forecast_data[0]))
@@ -1468,6 +1596,9 @@ def radar_panel():
                 st.markdown('#### Current market · live cash-out')
                 st.caption(f"{max(0,int(current_end-now))//60}:{max(0,int(current_end-now))%60:02d} remaining · trend: {bias['side'] if bias else 'Unavailable'}")
                 compact_cashout(row if current_valid else None,n,bias,now,shares,fee,low,high)
+                with st.container(height=160):
+                    st.markdown('**Major movement radar · paper scenarios**')
+                    scenario_panel(radar,row if current_valid else None,n,bias,now,shares,fee,forecast_data)
                 st.markdown('#### Next-round settlement forecast')
                 with st.container(height=340):
                     next_settlement_panel(radar,n,now,bias,start,forecast_extra,forecast_data)
@@ -1511,6 +1642,10 @@ def radar_panel():
         with st.expander("Forecast trials and outcome entry",expanded=False):
             with st.container(height=400):
                 next_trials_panel(now)
+                movement=list(st.session_state.get('movement_trials57',{}).values())
+                if movement:
+                    st.caption(f'Major movement trials: {len(movement)} · observed dips {sum(r["dip_seen"] is not None for r in movement)} · subsequent recovery bids {sum(r["recovery_seen"] is not None for r in movement)}')
+                    st.download_button('Export movement scenario CSV',pd.DataFrame(movement).to_csv(index=False),'movement57.csv','text/csv')
                 st.markdown('### Current-round settlement trials')
                 trials4=st.session_state.get('settlement_v51_trials',{})
                 for key,r in list(trials4.items())[-20:]:
@@ -1545,6 +1680,7 @@ def radar_panel():
                         position_bias=radar.next_bias(p['n'],now)
                         projection=scalp_projection(row[2],quote,p['n'],p['side'],position_bias,now,p['end'],p['shares'],p['fee'],low,high)
                         plan=cashout_plan(projection,quote,position_bias,now,p['end'],p['fee'],entry=p['entry'],peak=p.get('peak_bid'),shares=p['shares'])
+                        plan=stable_target(plan,quote,position_bias,now,p['end'],('position',i,p['slug']),p['entry'],p['fee'])
                         cashout_display(plan,opened=True)
                         if plan is not None: p.update(last_cashout_target=plan['target'],last_cashout_low=plan['lower'],last_cashout_high=plan['upper'],last_cashout_review=plan['review'],last_cashout_time=now)
                         if quote['bs']>=p['shares']:
@@ -1569,8 +1705,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V5.6.3 · 5m / 15m / 1h',page_icon='📈')
-    st.title('BTC Hybrid V5.6.3 · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V5.7 · 5m / 15m / 1h',page_icon='📈')
+    st.title('BTC Hybrid V5.7 · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     legacy_enabled=st.checkbox('Show legacy hourly research (optional)',value=False)
