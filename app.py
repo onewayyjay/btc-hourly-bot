@@ -1685,11 +1685,11 @@ def compact_cashout(row,n,bias,now,shares,fee,low,high,pre=False):
     st.markdown('<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">'+''.join(cells)+'</div>',unsafe_allow_html=True)
 
 
-PRICE_HORIZONS58={5:(3,5,7,10,15,30,60,90,120),15:(3,5,7,10,15,30,60,120,180,300),60:(3,5,7,10,15,30,60,120,300,600,900)}
+PRICE_HORIZONS58={5:(3,5,7,10,15,30,60,90,120),15:(45,60,90,120,180),60:(120,180,240,300,450,600)}
 
 def price_features58(row,n,now,settle=None):
     market,books,hist=row
-    recent=[x for x in hist if 0<=now-x[0]<=120]
+    recent=[x for x in hist if 0<=now-x[0]<={5:120,15:180,60:600}[n]]
     if len(recent)<8 or recent[-1][0]-recent[0][0]<15 or now-recent[-1][0]>3 or any(y[0]-x[0]>12 for x,y in zip(recent,recent[1:])): return None
     b=books['up']; d=books['down']
     if any(not 0<=now-q['ts']<=3 or q['ask']-q['bid']>.08 for q in (b,d)): return None
@@ -1707,12 +1707,28 @@ def price_features58(row,n,now,settle=None):
     micro=speed(3) if streaming else None; mid_speed=speed(7) if streaming else None
     depth=(b.get('depth',0)-d.get('depth',0))/2 if streaming else 0.
     flow=(b.get('flow',0)-d.get('flow',0))/2 if streaming else 0.
+    broad=None; medium=None
+    if n!=5:
+        lookback={15:120,60:300}[n]; minimum={15:45,60:120}[n]
+        mask=times>=times[-1]-lookback; tt=times[mask]; mm=mids[mask]
+        if len(tt)<8 or tt[-1]-tt[0]<minimum: return None
+        # Time buckets avoid overweighting bursts of quote messages.
+        buckets={}
+        for t,v in zip(tt,mm): buckets[int(t//5)]=(t,v)
+        arr=np.asarray(list(buckets.values())); tx=arr[:,0]-arr[0,0]; yy=arr[:,1]
+        broad=float(np.polyfit(tx,yy,1)[0])
+        medium=slow
     rem=market['end']-now; s=float(settle['p']) if settle else p
-    return dict(micro=micro,mid_speed=mid_speed,depth=depth,flow=flow,streaming=streaming,p=p,down=float(recent[-1][3]),velocity=velocity,slow=slow,vol=vol,pressure=pressure,settle=s,verified=settle is not None,remaining=rem,stamp=float(times[-1]),feature=[p,velocity*30,slow*60,vol*math.sqrt(30),pressure,s,rem/(60*n)])
+    return dict(broad=broad,medium=medium,micro=micro,mid_speed=mid_speed,depth=depth,flow=flow,streaming=streaming,p=p,down=float(recent[-1][3]),velocity=velocity,slow=slow,vol=vol,pressure=pressure,settle=s,verified=settle is not None,remaining=rem,stamp=float(times[-1]),feature=[p,velocity*30,slow*60,vol*math.sqrt(30),pressure,s,rem/(60*n)])
 
 def price_prediction58(f,h,records,n):
     # Separate point and path-extrema estimates; no entry bands, fees or cash-out targets.
     p=f['p']; drift=(.65*f['velocity']+.35*f['slow'])*min(h,45)+.12*(f['settle']-p)*min(1,h/60)+.012*f['pressure']*min(1,h/30)
+    if n!=5 and f.get('broad') is not None:
+        long_weight={15:.78,60:.90}[n]
+        effective={15:90,60:240}[n]
+        slope=long_weight*f['broad']+(1-long_weight)*f['slow']
+        drift=slope*effective*(1-math.exp(-h/effective))+.12*(f['settle']-p)*min(1,h/60)
     center=float(np.clip(p+drift,.01,.99)); width=max(.005,f['vol']*math.sqrt(h)*.8)
     low=float(np.clip(min(p,center)-width,.01,.99)); high=float(np.clip(max(p,center)+width,.01,.99))
     # Only completed, previously observed trials; compare like markets and horizons.
@@ -1756,7 +1772,44 @@ def countdown_status592(window,end,now,invalid=False):
 
 
 MIN_TREND_MOVE = 0.10  # absolute probability movement: 10 percentage points
-MIN_TREND_SECONDS = 7.0  # minimum modeled entry-to-peak duration
+MIN_TREND_SECONDS = 7.0  # legacy default for five-minute batches
+TREND_MINUTES_SECONDS={5:7,15:45,60:120}
+
+def trend_duration(n): return TREND_MINUTES_SECONDS[n]
+
+def structural_gate(state,n,slug,f,candidate):
+    """Confirm broad direction on fresh distinct observations; no forced actionable forecast."""
+    if n==5: return candidate,'Micro-trend mode'
+    if state.get('slug')!=slug:
+        state.clear(); state.update(slug=slug,primary=None,pending=None,since=None,last=None)
+    if f is None:
+        state.update(pending=None,since=None,last=None)
+        return None,'Stale / warming up — no active forecast'
+    stamp=f['stamp']; broad=f.get('broad'); slow=f['slow']
+    threshold={15:.00018,60:.000075}[n]; confirm={15:12,60:30}[n]
+    if state.get('last') is not None and stamp-state['last']>12:
+        state.update(pending=None,since=None)
+    if state.get('last') is None or stamp>state['last']:
+        state['last']=stamp
+        evidence=('UP' if broad>=threshold and slow>=0 else 'DOWN' if broad<=-threshold and slow<=0 else None) if broad is not None else None
+        if evidence is None or evidence==state['primary']:
+            state.update(pending=None,since=None)
+        elif evidence!=state.get('pending'):
+            state.update(pending=evidence,since=stamp)
+        elif stamp-state['since']>=confirm:
+            state.update(primary=evidence,pending=None,since=None)
+    primary=state['primary']
+    if primary is None: return None,'Establishing broader trend'
+    sign=1 if primary=='UP' else -1
+    if broad is None or sign*broad<threshold:
+        return None,primary+' · weakening / reversal not confirmed'
+    if sign*slow<0:
+        return None,primary+' · temporary pullback / forecast paused'
+    legs=trend_legs60(candidate)
+    if not legs or any(r['side']!=primary for r in legs):
+        return None,primary+' · no qualifying aligned forecast'
+    return candidate,primary+' · established broader trend'
+
 
 def trend_legs60(batch):
     """Ordered material endpoint moves, not cumulative uncertainty extrema."""
@@ -1783,7 +1836,7 @@ def trend_legs60(batch):
         t,p=points[a]; u,q=points[b]; side='UP' if q>p else 'DOWN'
         entry=p if side=='UP' else 1-p; exit=q if side=='UP' else 1-q
         # Midpoint forecasts are not executable ask/bid estimates.
-        if exit-entry >= MIN_TREND_MOVE - 1e-9 and u-t >= MIN_TREND_SECONDS:
+        if exit-entry >= MIN_TREND_MOVE - 1e-9 and u-t >= trend_duration(batch.get('n',5)):
             legs.append(dict(side=side,entry=entry,exit=exit,entry_window=window(a),exit_window=window(b),start=t,finish=u))
     return legs
 
@@ -1791,8 +1844,9 @@ def trend_legs60(batch):
 def trend_cards60(batch,now,invalid=False):
     from html import escape
     legs=trend_legs60(batch); cards=[]
+    duration=trend_duration((batch or {}).get('n',5))
     if not legs:
-        st.caption('No projected trend meeting both 10 percentage points and 7 seconds · scanning continues.')
+        st.caption(f'No projected trend meeting both 10 percentage points and {duration} seconds · scanning continues.')
     for i in range(len(legs)):
         r=legs[i]; color='#16a34a' if r['side']=='UP' else '#dc2626'
         status=countdown_status592(r['entry_window'],batch['end'],now,invalid)
@@ -1802,7 +1856,7 @@ def trend_cards60(batch,now,invalid=False):
     if batch and batch.get('visual'):
         factors=[r['cal_factor'] for r in batch['visual'] if 'cal_factor' in r]
         if factors: st.caption(f'Movement calibration: {min(factors):.0%}–{max(factors):.0%} of raw projected change · experimental shrinkage, not confidence.')
-    st.caption('Minimum modeled duration 7s; endpoint separation does not establish continuous movement or a 7s price hold. Ordered endpoint scenarios, not trained turning-point times. Countdown bins are coarse; midpoint levels exclude spreads and fees. Paper observation only.')
+    st.caption(f'Minimum modeled duration {duration}s; endpoint separation does not establish continuous movement or a {duration}s price hold. Ordered endpoint scenarios, not trained turning-point times. Countdown bins are coarse; midpoint levels exclude spreads and fees. Paper observation only.')
 
 
 def safe_chart_observations(history, origin, horizon, side, live_now=None):
@@ -1854,13 +1908,13 @@ def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fres
             parts.append(f'<circle cx="{x(t):.2f}" cy="{y(v):.2f}" r="4" fill="{color}"><title>{v:.1%} · {t:.0f}s</title></circle>')
     if not valid: parts.append(f'<text x="224" y="100" text-anchor="middle" fill="currentColor" font-size="12">{escape(message)}</text>')
     parts.append('</svg>')
-    trend_cards60(batch,live_now if live_now is not None else now,invalid)
+    trend_cards60(batch if batch else {'n':n},live_now if live_now is not None else now,invalid)
     cross_summary59(batch)
     st.html(''.join(parts))
     st.caption('Locked forecast from publication time. Dashed lines connect estimated endpoints; solid lines show available observed midpoints. Missing samples are skipped. Highs/lows are estimated extrema, not executable quotes.')
 
 # Event-driven publication; spacing is a noise filter, not a round quota.
-PRICE_SPACING582={5:2,15:2,60:2}
+PRICE_SPACING582={5:2,15:10,60:25}
 PRICE_PRELEAD583={5:(60,10),15:(120,15),60:(300,30)}
 
 def forecast_changed602(old,new,n,now):
@@ -1999,7 +2053,7 @@ def calibrated_prediction601(f,h,records,n,ctx,lead=0,origin='current',learn_sta
         m=f['micro']; v=f['mid_speed']; depth=f.get('depth',0); flow=f.get('flow',0)
         decay=math.exp(-max(0,lead)/8) if origin=='pre' else 1.
         impulse=(.65*m+.35*v)*8*(1-math.exp(-h/8))+.035*(.6*depth+.4*flow)*(1-math.exp(-h/5))
-        blend=.65*math.exp(-max(0,h-10)/35)*decay
+        blend={5:.65,15:.15,60:.05}[n]*math.exp(-max(0,h-10)/35)*decay
         raw=float(np.clip((1-blend)*raw+blend*(p+float(np.clip(impulse,-.30,.30))),.01,.99))
         method+=' + micro/order flow' 
     k,count=calibration601(records,n,h,origin,f['verified'],stamp,p,raw)
@@ -2042,7 +2096,7 @@ def price_panel58(radar,row,n,now,data):
     if batch and batch['end']!=end:
         rounds.pop(n,None); batch=None
     pre=st.session_state.setdefault('price591_pre',{}).get((n,end),[])
-    if batch is None and pre:
+    if batch is None and pre and n==5:
         batch=dict(pre[-1],slot=0); rounds[n]=batch
     f=None; slug=None
     if row and abs(row[0]['end']-end)<2:
@@ -2058,6 +2112,8 @@ def price_panel58(radar,row,n,now,data):
     for key in list(history):
         if key[1]<now-7200: history.pop(key,None)
     log=history.setdefault((n,end),[])
+    gate=state.setdefault('structural_gate',{}).setdefault(n,{})
+    if n!=5 and f is None: structural_gate(gate,n,slug,None,None)
     if f is not None:
         horizons=[h for h in PRICE_HORIZONS58[n] if f['remaining']>h+2 and (h>=15 or f.get('streaming'))]
         if horizons and (not batch or f['stamp']>batch.get('quote_stamp',batch['created'])):
@@ -2069,19 +2125,24 @@ def price_panel58(radar,row,n,now,data):
                 center,low,high,method,raw,k,cal_n=calibrated_prediction601(f,h,done,n,ctx)
                 r=dict(raw_pred=raw,cal_factor=k,cal_n=cal_n,baseline_pred=baseline[0],baseline_low=baseline[1],baseline_high=baseline[2],origin="current",n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
                 visual.append(dict(r))
-            candidate=dict(ctx=ctx,end=end,count=count,created=now,f=dict(f),visual=visual,slug=slug,quote_stamp=f['stamp'])
+            candidate=dict(n=n,ctx=ctx,end=end,count=count,created=now,f=dict(f),visual=visual,slug=slug,quote_stamp=f['stamp'])
+            if n!=5:
+                accepted,status=structural_gate(gate,n,slug,f,candidate)
+                gate['status']=status
+                if accepted is None: candidate['visual']=[]
             if forecast_changed602(batch,candidate,n,now):
                 batch=candidate; rounds[n]=batch; log.append(batch)
                 for r in visual if trend_legs60(batch) else []:
                     pending[(n,end,count,r['h'])]=dict(r,samples=list(r['samples']))
     st.caption('Feed: '+('WebSocket · micro-trend enabled' if f and f.get('micro') is not None and f.get('mid_speed') is not None else 'WebSocket · warming up' if f and f.get('streaming') else 'REST fallback / warming up') )
-    st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · minimum 10 pp / 7s · no fixed limit")
+    if n!=5: st.caption('Broader trend: '+(gate.get('status','Warming up') if f is not None else 'Stale / warming up — no active forecast'))
+    st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · minimum 10 pp / {trend_duration(n)}s · no fixed limit")
     if log:
         with st.expander('Current-round publication history',expanded=False):
             for old in reversed(log[-20:]):
                 legs=trend_legs60(old)
                 st.caption(f"Update {old['count']} · {max(0,int(end-old['created']))}s remaining at publication · "+(' / '.join(f"{r['side']} {r['entry']:.1%} → {r['exit']:.1%}" for r in legs) or 'Trend withdrawn'))
-    if batch and trend_legs60(batch):
+    if batch and trend_legs60(batch) and (n==5 or (f is not None and horizons and gate.get('status','').endswith('established broader trend') and not batch.get('pre'))):
         visual=batch['visual']; original=batch['f']; age=max(0,int(now-batch['created']))
         expired=now>=max(r['due'] for r in visual)
         changed=f is not None and (abs(f['p']-original['p'])>=.08 or abs(f['velocity']-original['velocity'])*30>=.08 or (original['verified'] and (not f['verified'] or abs(f['settle']-original['settle'])>=.12)))
@@ -2091,6 +2152,7 @@ def price_panel58(radar,row,n,now,data):
         if pre:
             with st.expander('Pre-opening prediction history',expanded=False):
                 for old in pre:
+                    if not old['visual']: continue
                     lo=min(r['low'] for r in old['visual']); hi=max(r['high'] for r in old['visual'])
                     st.caption(f"Prediction {old['count']} · {end-60*n-old['created']:.0f}s before opening · UP {lo:.1%}–{hi:.1%} / DOWN {1-hi:.1%}–{1-lo:.1%}")
         with st.expander('Detailed locked percentage forecast table',expanded=False):
@@ -2119,6 +2181,7 @@ def next_price_panel583(radar,row,n,now,start):
     history=state.setdefault((n,end),[])
     batch=history[-1] if history else None
     lead=begin-now; f=None
+    gate=st.session_state.setdefault('structural_pre_gate',{}).setdefault(n,{})
     if row and abs(row[0]['end']-end)<2 and 0<lead<=PRICE_PRELEAD583[n][0]:
         f=price_features58(row,n,now,None)
         if f is not None and (not batch or f['stamp']>batch.get('quote_stamp',batch['created'])):
@@ -2137,7 +2200,11 @@ def next_price_panel583(radar,row,n,now,start):
                     pad=f['vol']*math.sqrt(quote_lead)*.8
                     r=dict(origin="pre",p=anchor["p"],verified=False,raw_pred=raw,cal_factor=k,cal_n=cal_n,h=h,due=begin+h,pred=pred,low=max(.01,lo-pad),high=min(.99,hi+pad),method=method)
                     visual.append(r)
-                candidate=dict(ctx=ctx,end=end,created=now,f=anchor,visual=visual,slug=row[0]['slug'],count=count,pre=True,quote_stamp=f['stamp'])
+                candidate=dict(n=n,ctx=ctx,end=end,created=now,f=anchor,visual=visual,slug=row[0]['slug'],count=count,pre=True,quote_stamp=f['stamp'])
+                if n!=5:
+                    accepted,status=structural_gate(gate,n,row[0]['slug'],f,candidate)
+                    gate['status']=status
+                    if accepted is None: candidate['visual']=[]
                 if forecast_changed602(batch,candidate,n,now):
                     batch=candidate; history.append(batch)
                     trials=st.session_state.setdefault('price59_pre_trials',{})
@@ -2145,13 +2212,17 @@ def next_price_panel583(radar,row,n,now,start):
                         baseline=price_prediction58(baseline_anchor,r['h'],[],n)
                         trials[(n,end,count,r['h'])]=dict(r,n=n,slug=row[0]['slug'],begin=begin,last=begin,samples=[],gap=False,baseline_pred=baseline[0],baseline_low=max(.01,baseline[1]-pad),baseline_high=min(.99,baseline[2]+pad))
     st.caption('Feed: '+('WebSocket · micro-trend enabled' if f and f.get('micro') is not None and f.get('mid_speed') is not None else 'WebSocket · warming up' if f and f.get('streaming') else 'REST fallback / warming up'))
-    st.caption(f"Opens {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')} · continuous pre-opening scan · {len(history)} updates · minimum 10 pp / 7s · no fixed limit")
-    if batch and f is not None and trend_legs60(batch):
+    st.caption(f"Opens {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')} · continuous pre-opening scan · {len(history)} updates · minimum 10 pp / {trend_duration(n)}s · no fixed limit")
+    if n!=5:
+        if f is None: structural_gate(gate,n,None,None,None)
+        st.caption('Broader trend: '+(gate.get('status','Warming up') if f is not None else 'Stale / warming up — no active forecast'))
+    if batch and f is not None and trend_legs60(batch) and (n==5 or gate.get('status','').endswith('established broader trend')):
         st.caption(f"Locked forecast · published {begin-batch['created']:.0f}s before opening · projected opening UP {batch['f']['p']:.1%}")
         price_visual581(batch['f'],batch['visual'],begin,n,origin_label='Opening (est.)',batch=batch,live_now=now)
         if len(history)>1:
             with st.expander('Earlier pre-opening forecasts',expanded=False):
                 for old in reversed(history[-21:-1]):
+                    if not old['visual']: continue
                     lo=min(r['low'] for r in old['visual']); hi=max(r['high'] for r in old['visual'])
                     st.caption(f"UP {lo:.1%}–{hi:.1%} / DOWN {1-hi:.1%}–{1-lo:.1%} · published {begin-old['created']:.0f}s before opening")
         st.caption('Forecast horizons start at next opening. Upcoming quote extrapolation; no verified settlement reference; adaptive endpoint model activates only after validation.')
