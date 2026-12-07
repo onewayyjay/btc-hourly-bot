@@ -1112,238 +1112,278 @@ def scalp_radar_display(row,n,bias,now,shares,fee,low,high,pre=False):
         st.caption(f"Observed midpoint move: {f['change']*100:+.1f} percentage points · estimated net change at selected horizon: {f['net']*100:+.1f} points after assumed fee.")
 
 
+def compact_cashout(row,n,bias,now,shares,fee,low,high,pre=False):
+    from html import escape
+    cells=[]
+    books=row[1] if row else {}
+    for side in ('up','down'):
+        b=books.get(side); f=plan=None
+        fresh=bool(b and 0<=now-b['ts']<=15)
+        if fresh:
+            f=scalp_projection(row[2],b,n,side,bias,now,row[0]['end'],shares,fee,low,high,pre)
+            plan=cashout_plan(f,b,bias,now,row[0]['end'],fee,shares=shares,pre=pre)
+        bid=f"{b['bid']:.1%}" if fresh else '—'
+        ask=f"{b['ask']:.1%}" if fresh else '—'
+        target=f"{plan['target']:.1%}" if plan else '—'
+        band=f"{plan['lower']:.1%}–{plan['upper']:.1%}" if plan else '—'
+        entry=f"{f['entry_low']:.1%}–{f['entry_high']:.1%}" if f and f['entry_low']<=f['entry_high'] else '—'
+        status=f['status'] if f else 'Waiting for fresh quotes / history'
+        review=plan['status'] if plan else 'Cash-out estimate unavailable'
+        cells.append(f"""<div style="min-width:0;border:1px solid rgba(128,128,128,.35);border-radius:12px;padding:10px;box-sizing:border-box;height:245px;overflow:hidden;font-variant-numeric:tabular-nums">
+        <div style="font-weight:700">{side.upper()}</div><div style="font-size:12px;opacity:.8">Bid / ask</div><div style="font-size:17px;font-weight:600">{bid} / {ask}</div>
+        <div style="font-size:12px;opacity:.8;margin-top:7px">Est. cash-out bid</div><div style="font-size:27px;font-weight:700">{target}</div>
+        <div style="font-size:12px">Range: {band}</div><div style="font-size:12px">Entry range: {entry}</div>
+        <div style="font-size:11px;line-height:14px;margin-top:7px;min-height:42px;max-height:42px;overflow:hidden" title="{escape(status+' · '+review,quote=True)}">{escape(status)}<br>{escape(review)}</div></div>""")
+    st.markdown('<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">'+''.join(cells)+'</div>',unsafe_allow_html=True)
+
+
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
     radar=radar_feed_v55()
     if 'radar_positions54' not in st.session_state: st.session_state.radar_positions54=[]
-    shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
-    fee=st.number_input('Assumed total round-trip fee per share ($)',min_value=0.,max_value=1.,value=.02,step=.01,format='%.3f')
-    low,high=st.slider('Low-price observation band (%)',1,99,(20,50))
+    with st.expander("Paper research settings",expanded=False):
+        shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
+        fee=st.number_input('Assumed total round-trip fee per share ($)',min_value=0.,max_value=1.,value=.02,step=.01,format='%.3f')
+        low,high=st.slider('Low-price observation band (%)',1,99,(20,50))
     @st.fragment(run_every='2s')
     def show():
         rows,errors=radar.get(); upcoming,upcoming_errors=radar.get_upcoming(); now=time.time(); positions=st.session_state.radar_positions54
         forecast_data,_=radar.bg.get('candles',90)
         forecast_extra=radar.feed.extras()
         if forecast_data is not None: forecast_extra.update(forecast_chart(forecast_data[0]))
-        for n in (15,60):
-            st.markdown(f'### {n if n<60 else 1}{"m" if n<60 else "h"} contract')
-            # Show the next-round outlook even when current books are one-sided or absent.
-            start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min')+pd.Timedelta(minutes=n)
-            bias=radar.next_bias(n,now)
-            st.caption('Next round starts '+start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET'))
-            if bias:
-                st.metric('Underlying trend (not settlement)',bias['side'])
-                st.write(bias['label'])
-                st.caption(f"Immediate {bias['fast']:+.1f} | short {bias['short']:+.1f} | primary {bias['primary']:+.1f} | broader {bias['broad']:+.1f} bps")
-                st.caption(f"Trend age {int(bias['duration'])}s • agreement score {bias['score']:+.2f} (not probability) • direction flips {bias['flips']} • state changes {bias['changes']}")
-                st.caption('Completed-candle structure: '+({1:'Higher highs/lows',-1:'Lower highs/lows',0:'Mixed / unavailable'}[bias['structure']]))
-                if bias['pending']: st.caption(f"Pending {bias['pending']} • {bias['progress']:.0f}/{bias.get('wait',bias['confirm']*(2 if bias['pending']=='NEUTRAL' else 1))}s confirmation")
-            else: st.caption('Sustained trend: warming up, missing history or stale BTC data')
-            row=rows.get(n)
-            current_end=start.timestamp()
-            st.markdown('#### Current market · live cash-out')
-            st.caption(f"{max(0,int(current_end-now))//60}:{max(0,int(current_end-now))%60:02d} remaining · closes {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')}")
-            current_valid=bool(row and abs(row[0]['end']-current_end)<2 and now<row[0]['end'] and all(0<=now-b['ts']<=15 for b in row[1].values()))
-            if current_valid:
-                st.caption(row[0]['slug'])
-                scalp_radar_display(row,n,bias,now,shares,fee,low,high)
-            else:
-                st.caption('Current-round cash-out unavailable: '+errors.get(n,'awaiting fresh active-market quotes'))
-            st.divider()
-            st.markdown('#### Next market · forecast and cash-out')
-            next_settlement_panel(radar,n,now,bias,start,forecast_extra,forecast_data)
-            upcoming_row=upcoming.get(n)
-            if upcoming_row and abs(upcoming_row[0]['end']-(start+pd.Timedelta(minutes=n)).timestamp())<2 and now<start.timestamp():
-                scalp_radar_display(upcoming_row,n,bias,now,shares,fee,low,high,True)
-            else: st.caption('Pre-round contract radar: '+upcoming_errors.get(n,'Upcoming quotes not available yet'))
-            settlement_panel(radar,n,now,bias)
-            if not current_valid: continue
-            m,books,hist=row
-            st.markdown('**Current market · paper positions and chart**')
-            trend=trend_stage(hist,n,bias)
-            if trend:
-                side,stage,fast,slow,change=trend
-                st.write(f'{side.upper()} bias | {stage} | BTC short move {fast:+.1f} bps | contract midpoint move {change*100:+.1f} pp')
-                if low<=books[side]['ask']*100<=high and stage=='Contract momentum aligned': st.info('Low-price observation band + directional confirmation (experimental).')
-            else: st.caption('Collecting uninterrupted trend history')
-            for s,b in books.items():
-                st.write(f"{s.upper()} bid {b['bid']*100:.1f}% | ask {b['ask']*100:.1f}% | spread {(b['ask']-b['bid'])*100:.1f} pp | top size {b['az']:.1f} shares")
-                if st.button(f'Paper buy {s.upper()}',key=f'buy-{n}-{s}',disabled=b['az']<shares or m['end']-now<10):
-                    positions.append(dict(slug=m['slug'],n=n,side=s,entry=b['ask'],shares=shares,fee=fee,end=m['end'],status='Open',time=now,entry_bid=b['bid'],entry_spread=b['ask']-b['bid'],peak_bid=b['bid'] if b['bs']>=shares else None,trough_bid=b['bid'] if b['bs']>=shares else None))
-            if len(hist)>1:
-                chart=pd.DataFrame(hist,columns=['time','BTC','UP','DOWN']); chart['time']=pd.to_datetime(chart.time,unit='s',utc=True); st.line_chart(chart.set_index('time')[['UP','DOWN']]*100)
-        next_trials_panel(now)
-        st.markdown('### Current-round settlement trials')
-        trials4=st.session_state.get('settlement_v51_trials',{})
-        for key,r in list(trials4.items())[-20:]:
-            if now>=r['end']:
-                r['outcome']=st.selectbox(f"{r['market_minutes']}m | {r['start']} | {r['checkpoint']}s | {r['direction']}",['Unresolved','UP','DOWN'],index=['Unresolved','UP','DOWN'].index(r['outcome']),key='settle4'+key)
-        if trials4:
-            resolved=[r for r in trials4.values() if r['outcome']!='Unresolved']
-            for n4 in (15,60):
-                rr=[r for r in resolved if r['market_minutes']==n4]; directional=[r for r in rr if r['direction']!='NEUTRAL']
-                if rr: st.caption(f"{n4}m: {sum(r['direction']==r['outcome'] for r in directional)}/{len(directional)} directional correct; {len(rr)-len(directional)} neutral; Brier {sum((r['p_up']-int(r['outcome']=='UP'))**2 for r in rr)/len(rr):.3f}")
-            st.download_button('Export current-round trials CSV',pd.DataFrame(list(trials4.values())).to_csv(index=False),'settlement_v51.csv','text/csv')
-        st.caption('One snapshot 5–15 seconds before close, while dashboard is active. Enter official outcomes manually; session storage only.')
-        st.markdown('### Paper positions')
-        for i,p in enumerate(positions):
-            row=rows.get(p['n']); quote=None
-            if p['status']=='Open' and now>=p['end']: p['status']='Expired – unresolved'
-            if p['status']=='Open' and row and row[0]['slug']==p['slug']:
-                b=row[1][p['side']]
-                if 0<=now-b['ts']<=15: quote=b
-            label=f"{p['n']}m {p['side'].upper()} | {p['shares']:g} shares @ {p['entry']*100:.1f}% | {p['status']}"
-            st.write(label)
-            if quote:
-                if quote['bs']>=p['shares']:
-                    bid=quote['bid']; peak=p.get('peak_bid'); trough=p.get('trough_bid')
-                    p['peak_bid']=bid if peak is None else max(peak,bid)
-                    p['trough_bid']=bid if trough is None else min(trough,bid)
-                    p['observed_best_net']=(p['peak_bid']-p['entry']-p['fee'])*p['shares']
-                    p['observed_worst_net']=(p['trough_bid']-p['entry']-p['fee'])*p['shares']
-                    st.caption(f"Observed executable-size bid range: {p['trough_bid']*100:.1f}–{p['peak_bid']*100:.1f}% | best/worst paper P/L ${p['observed_best_net']:+.2f} / ${p['observed_worst_net']:+.2f}")
-                position_bias=radar.next_bias(p['n'],now)
-                projection=scalp_projection(row[2],quote,p['n'],p['side'],position_bias,now,p['end'],p['shares'],p['fee'],low,high)
-                plan=cashout_plan(projection,quote,position_bias,now,p['end'],p['fee'],entry=p['entry'],peak=p.get('peak_bid'),shares=p['shares'])
-                cashout_display(plan,opened=True)
-                if plan is not None: p.update(last_cashout_target=plan['target'],last_cashout_low=plan['lower'],last_cashout_high=plan['upper'],last_cashout_review=plan['review'],last_cashout_time=now)
-                if quote['bs']>=p['shares']:
-                    gain=quote['bid']-p['entry']-p['fee']
-                    if p['end']-now<=30: st.warning('Paper exit review — expiry approaching')
-                    elif projection and (not projection['aligned'] or projection['change']<-.015): st.warning('Paper exit review — trend / quote weakening')
-                    elif gain>=.08: st.info('Paper profit-taking review — observed net gain at least 8 percentage points')
-                pnl=(quote['bid']-p['entry']-p['fee'])*p['shares']; st.caption(f'Bid-marked net P/L ${pnl:+.2f} (assumed fees)')
-                if st.button('Paper exit',key=f'exit-{i}',disabled=quote['bs']<p['shares']): p.update(status='Closed',exit=quote['bid'],pnl=pnl,exit_time=now,exit_kind='Manual paper exit')
-            elif p['status']=='Expired – unresolved':
-                outcome=st.selectbox('Verified official outcome', ['Unresolved','UP','DOWN'],key=f'resolve-{i}')
-                if st.button('Record settlement',key=f'settle-{i}',disabled=outcome=='Unresolved'):
-                    value=float(outcome.lower()==p['side']); p.update(status='Settled',exit=value,pnl=(value-p['entry']-p['fee'])*p['shares'],exit_time=p['end'],exit_kind='Verified settlement')
-        if positions:
-            st.metric('Closed / settled paper net P/L',f"${sum(p.get('pnl',0) for p in positions):+.2f}")
-            st.download_button('Export paper trades CSV',pd.DataFrame(positions).to_csv(index=False),'radar_paper.csv','text/csv')
-        scalp_analytics(positions)
-        st.caption('Simulated fills at observed top-of-book only, no actual orders. Fees are manually assumed; latency, partial fills and slippage can worsen execution. Positions are session-only; export before closing.')
+        market_tabs=st.tabs(['15-minute market','1-hour market'])
+        for n,tab in zip((15,60),market_tabs):
+            with tab:
+                start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min')+pd.Timedelta(minutes=n)
+                bias=radar.next_bias(n,now)
+                row=rows.get(n); current_end=start.timestamp()
+                current_valid=bool(row and abs(row[0]['end']-current_end)<2 and now<row[0]['end'] and all(0<=now-b['ts']<=15 for b in row[1].values()))
+                upcoming_row=upcoming.get(n)
+                upcoming_valid=bool(upcoming_row and abs(upcoming_row[0]['end']-(start+pd.Timedelta(minutes=n)).timestamp())<2 and now<start.timestamp())
+                st.markdown('#### Current market · live cash-out')
+                st.caption(f"{max(0,int(current_end-now))//60}:{max(0,int(current_end-now))%60:02d} remaining · trend: {bias['side'] if bias else 'Unavailable'}")
+                compact_cashout(row if current_valid else None,n,bias,now,shares,fee,low,high)
+                st.markdown('#### Next-round settlement forecast')
+                with st.container(height=340):
+                    next_settlement_panel(radar,n,now,bias,start,forecast_extra,forecast_data)
+                st.markdown('#### Next market · cash-out projections')
+                compact_cashout(upcoming_row if upcoming_valid else None,n,bias,now,shares,fee,low,high,True)
+                with st.expander('Trend, quote and cash-out details',expanded=False):
+                    with st.container(height=400):
+                        st.caption('Next round starts '+start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET'))
+                        if bias:
+                            st.metric('Underlying trend (not settlement)',bias['side']); st.write(bias['label'])
+                            st.caption(f"Immediate {bias['fast']:+.1f} | short {bias['short']:+.1f} | primary {bias['primary']:+.1f} | broader {bias['broad']:+.1f} bps")
+                            st.caption(f"Trend age {int(bias['duration'])}s • agreement score {bias['score']:+.2f} (not probability) • direction flips {bias['flips']} • state changes {bias['changes']}")
+                            st.caption('Completed-candle structure: '+({1:'Higher highs/lows',-1:'Lower highs/lows',0:'Mixed / unavailable'}[bias['structure']]))
+                            if bias['pending']: st.caption(f"Pending {bias['pending']} • {bias['progress']:.0f}/{bias.get('wait',bias['confirm']*(2 if bias['pending']=='NEUTRAL' else 1))}s confirmation")
+                        else: st.caption('Sustained trend: warming up, missing history or stale BTC data')
+                        if current_valid: scalp_radar_display(row,n,bias,now,shares,fee,low,high)
+                        else: st.caption('Current quotes: '+errors.get(n,'awaiting fresh active-market quotes'))
+                        if upcoming_valid: scalp_radar_display(upcoming_row,n,bias,now,shares,fee,low,high,True)
+                        else: st.caption('Upcoming quotes: '+upcoming_errors.get(n,'not available yet'))
+                with st.expander('Current-round settlement and reference feed',expanded=False):
+                    with st.container(height=340):
+                        settlement_panel(radar,n,now,bias)
+                with st.expander('Paper entries and contract chart',expanded=False):
+                    with st.container(height=400):
+                        if not current_valid:
+                            st.caption("Waiting for fresh active-market quotes."); continue
+                        m,books,hist=row
+                        st.markdown('**Current market · paper positions and chart**')
+                        trend=trend_stage(hist,n,bias)
+                        if trend:
+                            side,stage,fast,slow,change=trend
+                            st.write(f'{side.upper()} bias | {stage} | BTC short move {fast:+.1f} bps | contract midpoint move {change*100:+.1f} pp')
+                            if low<=books[side]['ask']*100<=high and stage=='Contract momentum aligned': st.info('Low-price observation band + directional confirmation (experimental).')
+                        else: st.caption('Collecting uninterrupted trend history')
+                        for s,b in books.items():
+                            st.write(f"{s.upper()} bid {b['bid']*100:.1f}% | ask {b['ask']*100:.1f}% | spread {(b['ask']-b['bid'])*100:.1f} pp | top size {b['az']:.1f} shares")
+                            if st.button(f'Paper buy {s.upper()}',key=f'buy-{n}-{s}',disabled=b['az']<shares or m['end']-now<10):
+                                positions.append(dict(slug=m['slug'],n=n,side=s,entry=b['ask'],shares=shares,fee=fee,end=m['end'],status='Open',time=now,entry_bid=b['bid'],entry_spread=b['ask']-b['bid'],peak_bid=b['bid'] if b['bs']>=shares else None,trough_bid=b['bid'] if b['bs']>=shares else None))
+                        if len(hist)>1:
+                            chart=pd.DataFrame(hist,columns=['time','BTC','UP','DOWN']); chart['time']=pd.to_datetime(chart.time,unit='s',utc=True); st.line_chart(chart.set_index('time')[['UP','DOWN']]*100,height=240)
+        with st.expander("Forecast trials and outcome entry",expanded=False):
+            with st.container(height=400):
+                next_trials_panel(now)
+                st.markdown('### Current-round settlement trials')
+                trials4=st.session_state.get('settlement_v51_trials',{})
+                for key,r in list(trials4.items())[-20:]:
+                    if now>=r['end']:
+                        r['outcome']=st.selectbox(f"{r['market_minutes']}m | {r['start']} | {r.get('lead',0):.0f}s | {r['direction']}",['Unresolved','UP','DOWN'],index=['Unresolved','UP','DOWN'].index(r['outcome']),key='settle4'+key)
+                if trials4:
+                    resolved=[r for r in trials4.values() if r['outcome']!='Unresolved']
+                    for n4 in (15,60):
+                        rr=[r for r in resolved if r['market_minutes']==n4]; directional=[r for r in rr if r['direction']!='NEUTRAL']
+                        if rr: st.caption(f"{n4}m: {sum(r['direction']==r['outcome'] for r in directional)}/{len(directional)} directional correct; {len(rr)-len(directional)} neutral; Brier {sum((r['p_up']-int(r['outcome']=='UP'))**2 for r in rr)/len(rr):.3f}")
+                    st.download_button('Export current-round trials CSV',pd.DataFrame(list(trials4.values())).to_csv(index=False),'settlement_v51.csv','text/csv')
+                st.caption('One snapshot 5–15 seconds before close, while dashboard is active. Enter official outcomes manually; session storage only.')
+        with st.expander("Paper positions and performance analytics",expanded=False):
+            with st.container(height=420):
+                st.markdown('### Paper positions')
+                for i,p in enumerate(positions):
+                    row=rows.get(p['n']); quote=None
+                    if p['status']=='Open' and now>=p['end']: p['status']='Expired – unresolved'
+                    if p['status']=='Open' and row and row[0]['slug']==p['slug']:
+                        b=row[1][p['side']]
+                        if 0<=now-b['ts']<=15: quote=b
+                    label=f"{p['n']}m {p['side'].upper()} | {p['shares']:g} shares @ {p['entry']*100:.1f}% | {p['status']}"
+                    st.write(label)
+                    if quote:
+                        if quote['bs']>=p['shares']:
+                            bid=quote['bid']; peak=p.get('peak_bid'); trough=p.get('trough_bid')
+                            p['peak_bid']=bid if peak is None else max(peak,bid)
+                            p['trough_bid']=bid if trough is None else min(trough,bid)
+                            p['observed_best_net']=(p['peak_bid']-p['entry']-p['fee'])*p['shares']
+                            p['observed_worst_net']=(p['trough_bid']-p['entry']-p['fee'])*p['shares']
+                            st.caption(f"Observed executable-size bid range: {p['trough_bid']*100:.1f}–{p['peak_bid']*100:.1f}% | best/worst paper P/L ${p['observed_best_net']:+.2f} / ${p['observed_worst_net']:+.2f}")
+                        position_bias=radar.next_bias(p['n'],now)
+                        projection=scalp_projection(row[2],quote,p['n'],p['side'],position_bias,now,p['end'],p['shares'],p['fee'],low,high)
+                        plan=cashout_plan(projection,quote,position_bias,now,p['end'],p['fee'],entry=p['entry'],peak=p.get('peak_bid'),shares=p['shares'])
+                        cashout_display(plan,opened=True)
+                        if plan is not None: p.update(last_cashout_target=plan['target'],last_cashout_low=plan['lower'],last_cashout_high=plan['upper'],last_cashout_review=plan['review'],last_cashout_time=now)
+                        if quote['bs']>=p['shares']:
+                            gain=quote['bid']-p['entry']-p['fee']
+                            if p['end']-now<=30: st.warning('Paper exit review — expiry approaching')
+                            elif projection and (not projection['aligned'] or projection['change']<-.015): st.warning('Paper exit review — trend / quote weakening')
+                            elif gain>=.08: st.info('Paper profit-taking review — observed net gain at least 8 percentage points')
+                        pnl=(quote['bid']-p['entry']-p['fee'])*p['shares']; st.caption(f'Bid-marked net P/L ${pnl:+.2f} (assumed fees)')
+                        if st.button('Paper exit',key=f'exit-{i}',disabled=quote['bs']<p['shares']): p.update(status='Closed',exit=quote['bid'],pnl=pnl,exit_time=now,exit_kind='Manual paper exit')
+                    elif p['status']=='Expired – unresolved':
+                        outcome=st.selectbox('Verified official outcome', ['Unresolved','UP','DOWN'],key=f'resolve-{i}')
+                        if st.button('Record settlement',key=f'settle-{i}',disabled=outcome=='Unresolved'):
+                            value=float(outcome.lower()==p['side']); p.update(status='Settled',exit=value,pnl=(value-p['entry']-p['fee'])*p['shares'],exit_time=p['end'],exit_kind='Verified settlement')
+                if positions:
+                    st.metric('Closed / settled paper net P/L',f"${sum(p.get('pnl',0) for p in positions):+.2f}")
+                    st.download_button('Export paper trades CSV',pd.DataFrame(positions).to_csv(index=False),'radar_paper.csv','text/csv')
+                scalp_analytics(positions)
+                st.caption('Simulated fills at observed top-of-book only, no actual orders. Fees are manually assumed; latency, partial fills and slippage can worsen execution. Positions are session-only; export before closing.')
     show()
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V5.6.1 · 15m / 1h',page_icon='📈')
-    st.title('BTC Hybrid V5.6.1 · 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V5.6.2 · 15m / 1h',page_icon='📈')
+    st.title('BTC Hybrid V5.6.2 · 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
-    st.subheader('Original hourly predictor · legacy research only')
-    st.caption('This legacy section uses Chainlink/Coinbase, not Binance BTC/USDT. For automatic hourly targets use the radar above. Leave target at zero to disable.')
-    feed=live_v44(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
-    st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
-    source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
-    target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
-    tracking=st.checkbox('Enable paper prediction logging (shared app storage)',value=False)
-    st.caption('One snapshot per model per 5-minute interval. Logs may disappear on cloud restart. Do not enter personal information.')
-    config=(source,target,end.isoformat())
-    engine=st.session_state.get('event_engine_v44')
-    if engine is None or st.session_state.get('event_config_v44')!=config or not engine.thread.is_alive():
-        if engine is not None: engine.stop()
-        engine=EventEngine(feed,bg,source,target,end)
-        st.session_state['event_engine_v44']=engine; st.session_state['event_config_v44']=config
-    @st.fragment(run_every='2s')
-    def dashboard():
-        now=pd.Timestamp.now(tz='UTC')
-        if now>=end: st.rerun()
-        if not engine.thread.is_alive(): st.rerun()
-        result,error,updates=engine.touch()
-        a,b=st.columns(2); seconds=(end-now).total_seconds()
-        b.metric('Time remaining',f'{int(seconds)//60}:{int(seconds)%60:02d}')
-        last,oracle,live_flow,live_count=feed.snapshot(); live_tick=oracle if source.startswith('Chainlink') else last
-        fresh=live_tick is not None and 0<=time.time()-live_tick[0]<=15
-        a.metric('Reference price',f'${live_tick[1]:,.2f}' if fresh else 'Unavailable')
-        if not fresh: st.warning('Selected feed warming up or stale. No prediction.'); return
-        if not target: st.info('Enter the exact target to start predictions.'); return
-        if result is None: st.warning(error or 'Prediction engine warming up'); return
-        if time.time()-result['completed']>3 or not 0<=time.time()-result['tick'][0]<=15:
-            st.warning('Prediction snapshot stale; waiting for fresh calculation.'); return
-        now=result['now']; seconds=result['seconds']; tick=result['tick']; price=result['price']; flow=result['flow']; count=result['count']
-        c=result['c']; candle_source=result['candle_source']; extra=result['extra']; spot=result['spot']; spot_error=result['spot_error']; fut=result['fut']; fut_error=result['fut_error']
-        probs=result['probs']; eff=result['eff']; sigma=result['sigma']; score=result['score']; e9=result['e9']; e21=result['e21']
-        st.caption(f"Prediction input age: {time.time()-tick[0]:.2f}s • Compute: {result['ms']:.1f} ms • Snapshot age: {time.time()-result['completed']:.2f}s • Updates: {updates}")
-        st.caption('Event-driven engine: up to 4 calculations/sec; 2-second dashboard refresh. Prediction uses the snapshot price below.')
-        st.write(f'Prediction reference price: ${price:,.2f}')
-        st.write('60-second executed trade imbalance: '+(f'{flow:+.1%} ({count} trades)' if flow is not None else 'warming up / unavailable'))
-        st.caption('Historical candle source: '+candle_source)
-        with st.expander('Additional market information',expanded=True):
-            st.dataframe(pd.DataFrame([{'Signal':k,'Value':round(v,6)} for k,v in extra.items()]),hide_index=True)
-            st.caption('Depth: +/- 10 basis points; CVD in BTC; flow and depth are signed fractions. Kraken comparison and futures metrics are context only. Kraken ticker freshness measures receipt, not exchange event time.')
-            if spot is None: st.caption('Kraken spot: '+str(spot_error))
-            if fut is None: st.caption('Kraken futures: '+str(fut_error))
-            if 'depth' not in extra: st.caption('Order book unavailable / warming up')
-            if 'flow_300' not in extra: st.caption('Five-minute trade coverage incomplete')
-        with st.expander('Liquidity sweep radar',expanded=True):
-            if 'sweep_signal' not in extra: st.caption('Warming up: requires 5.5 minutes of retained Coinbase trades.')
-            else:
-                st.write(f"Recent high ${extra['sweep_high']:,.2f} | low ${extra['sweep_low']:,.2f}")
-                signal=extra['sweep_signal']
-                st.write('Bullish low sweep / reclaim' if signal>0 else 'Bearish high sweep / rejection' if signal<0 else 'No recent confirmed price-pattern sweep')
-                if signal: st.caption('Trade-flow confirmation: '+('Yes' if extra.get('sweep_confirmed') else 'No'))
-            st.caption('Coinbase price-pattern proxy; cannot observe hidden stops or prove liquidations. Experimental thresholds.')
-        with st.expander('Pressure intelligence engine',expanded=True):
-            rows=[]
-            for n in (1,5,15,30,60,300):
-                key=f'pressure_ratio_{n}'
-                if key in extra:
-                    ratio=extra[key]
-                    rows.append({'Window':f'{n}s','Buy BTC':round(extra[f'pressure_buy_{n}'],4),'Sell BTC':round(extra[f'pressure_sell_{n}'],4),'Buy share':f'{(ratio+1)/2:.1%}','Trades':extra[f'pressure_count_{n}']})
-                else: rows.append({'Window':f'{n}s','Buy share':'Warming up / unavailable'})
-            st.dataframe(pd.DataFrame(rows).fillna(''),hide_index=True)
-            if 'pressure_acceleration' in extra: st.metric('5s pressure acceleration',f"{extra['pressure_acceleration']:+.2f}")
-            if 'pressure_signal' in extra:
-                signal=extra['pressure_signal']
-                st.metric('Pressure signal','Bullish' if signal>=.15 else 'Bearish' if signal<=-.15 else 'Neutral / mixed',f'{signal:+.2f}',delta_color='off')
-                flags=[name for key,name in [('pressure_absorption','Possible absorption'),('pressure_divergence','Price/flow divergence'),('pressure_exhaustion','Possible exhaustion'),('pressure_reversal','Pressure reversal')] if extra.get(key)]
-                st.write(' | '.join(flags) if flags else 'No flagged pressure pattern')
-            else: st.caption('Waiting for at least 60 seconds of retained trade history and sufficient trades.')
-            st.caption('Coinbase executed taker volume only. Experimental thresholds; absorption and exhaustion are proxies. Pressure has at most 5% hybrid weight; neutral signals do not alter the baseline.')
-        with st.expander('Price action intelligence',expanded=True):
-            labels={0:'None',1:'Bullish engulfing',-1:'Bearish engulfing',2:'Hammer',-2:'Shooting star',3:'Doji'}
-            directions={-1:'Bearish',0:'Mixed',1:'Bullish'}
-            rows=[]
-            for n in (1,5,15,30):
-                k=f'chart_{n}m_'
-                if k+'structure' not in extra: continue
-                rows.append({'Chart':f'{n}m','Structure':directions[extra[k+'structure']], 'BOS':directions[extra[k+'bos']] if extra[k+'bos'] else 'None','CHoCH':directions[extra[k+'choch']] if extra[k+'choch'] else 'None','Pattern':labels[extra[k+'pattern']], 'Support':round(extra[k+'support'],2),'Resistance':round(extra[k+'resistance'],2)})
-            if rows: st.dataframe(pd.DataFrame(rows),hide_index=True)
-            else: st.caption('Waiting for valid closed OHLC bars.')
-            if 'chart_signal' in extra: st.metric('Chart signal',directions[int(np.sign(extra['chart_signal']))] if abs(extra['chart_signal'])>=.15 else 'Mixed',f"{extra['chart_signal']:+.2f}",delta_color='off')
-            st.caption('Closed candles only; two-bar pivot confirmation. Higher timeframes require more complete history. Experimental 5% blend; not calibrated odds.')
-        st.metric('Hybrid direction','UP' if probs['Hybrid']>=.5 else 'DOWN',f"UP model estimate {probs['Hybrid']:.1%}",delta_color='off')
-        st.caption('Not calibrated odds. V3.5 adds an experimental 5% chart blend when directional; V3.4 baseline is retained. Weights are not trained.')
-        st.write(f"Regime: {'Trending' if eff>=.30 else 'Mixed / choppy'} | Momentum votes {score:+d}/6 | Volatility {sigma:.3%}/min")
-        st.dataframe(pd.DataFrame([{'Model':k,'Direction':'UP' if p>=.5 else 'DOWN','UP estimate':f'{p:.1%}'} for k,p in probs.items()]),hide_index=True)
-        st.metric('Distance to target',f'${price-target:+,.2f}')
-        if flow is None or abs(probs['Hybrid']-.5)<.1 or len({p>=.5 for p in probs.values()})>1: st.warning('Incomplete or mixed evidence; observation only.')
-        if tracking:
-            try: record(hour.isoformat(),int(seconds//300),probs,target,source+' | '+candle_source,now.isoformat(),extra)
-            except sqlite3.Error as e: st.warning(f'Logging unavailable: {e}')
-        chart=pd.DataFrame({'Historical close':c,'EMA 9':e9,'EMA 21':e21}).tail(120); st.line_chart(chart)
-        st.caption('Labeled historical exchange candles drive trend and volatility. Chainlink spot stream is not an exact reconstruction of settlement averages. Verify official target and result.')
-    dashboard()
-    with st.expander('Paper accuracy tracker'):
-        try:
-            h=history()
-            if h.empty: st.info('No predictions recorded yet.')
-            else:
-                pending=h[(h.outcome.isna()) & (pd.to_datetime(h.hour,utc=True)+pd.Timedelta(hours=1)<=pd.Timestamp.now(tz='UTC'))]
-                if not pending.empty:
-                    market=st.selectbox('Completed hour (UTC)',pending.hour.unique()); result=st.radio('Official resolved outcome',['UP','DOWN'],horizontal=True)
-                    if st.button('Record verified result'):
-                        with db() as con: con.execute('UPDATE forecasts SET outcome=? WHERE hour=? AND outcome IS NULL',(int(result=='UP'),market))
-                        st.rerun()
-                settled=h.dropna(subset=['outcome']).copy()
-                if not settled.empty:
-                    settled['correct']=((settled.p>=.5)==(settled.outcome==1)).astype(float); settled['brier']=(settled.p-settled.outcome)**2
-                    # Separate lead time and source; repeated snapshots within one hour are correlated.
-                    st.dataframe(settled.groupby(['source','bucket','model']).agg(n=('correct','size'),accuracy=('correct','mean'),brier=('brier','mean')).reset_index(),hide_index=True)
-                with db() as con: features=pd.read_sql_query('SELECT * FROM features',con)
-                st.download_button('Export market features CSV',features.to_csv(index=False),'btc_features.csv','text/csv')
-                st.download_button('Export forecast history CSV',h.to_csv(index=False),'btc_forecasts.csv','text/csv')
-                st.caption('Enter official results manually. Bucket is floor(minutes remaining / 5). Compare same source and lead-time bucket; snapshots across buckets are correlated.')
-        except sqlite3.Error as e: st.warning(f'Tracker unavailable: {e}')
+    legacy_enabled=st.checkbox('Show legacy hourly research (optional)',value=False)
+    if not legacy_enabled:
+        old_engine=st.session_state.pop('event_engine_v44',None)
+        if old_engine is not None: old_engine.stop()
+    else:
+        st.subheader('Original hourly predictor · legacy research only')
+        st.caption('This legacy section uses Chainlink/Coinbase, not Binance BTC/USDT. For automatic hourly targets use the radar above. Leave target at zero to disable.')
+        feed=live_v44(); bg=background_v35(); hour=pd.Timestamp.now(tz='UTC').floor('h'); end=hour+pd.Timedelta(hours=1)
+        st.write('Market start (ET): '+hour.tz_convert('America/New_York').strftime('%b %d %I:%M %p %Z'))
+        source=st.selectbox('Reference feed (verify contract rules)',['Chainlink BTC/USD','Coinbase BTC/USD proxy'])
+        target=st.number_input('Exact price to beat from contract',min_value=0.,value=0.,step=.01,format='%.2f',key='target_'+str(hour)+source)
+        tracking=st.checkbox('Enable paper prediction logging (shared app storage)',value=False)
+        st.caption('One snapshot per model per 5-minute interval. Logs may disappear on cloud restart. Do not enter personal information.')
+        config=(source,target,end.isoformat())
+        engine=st.session_state.get('event_engine_v44')
+        if engine is None or st.session_state.get('event_config_v44')!=config or not engine.thread.is_alive():
+            if engine is not None: engine.stop()
+            engine=EventEngine(feed,bg,source,target,end)
+            st.session_state['event_engine_v44']=engine; st.session_state['event_config_v44']=config
+        @st.fragment(run_every='2s')
+        def dashboard():
+            now=pd.Timestamp.now(tz='UTC')
+            if now>=end: st.rerun()
+            if not engine.thread.is_alive(): st.rerun()
+            result,error,updates=engine.touch()
+            a,b=st.columns(2); seconds=(end-now).total_seconds()
+            b.metric('Time remaining',f'{int(seconds)//60}:{int(seconds)%60:02d}')
+            last,oracle,live_flow,live_count=feed.snapshot(); live_tick=oracle if source.startswith('Chainlink') else last
+            fresh=live_tick is not None and 0<=time.time()-live_tick[0]<=15
+            a.metric('Reference price',f'${live_tick[1]:,.2f}' if fresh else 'Unavailable')
+            if not fresh: st.warning('Selected feed warming up or stale. No prediction.'); return
+            if not target: st.info('Enter the exact target to start predictions.'); return
+            if result is None: st.warning(error or 'Prediction engine warming up'); return
+            if time.time()-result['completed']>3 or not 0<=time.time()-result['tick'][0]<=15:
+                st.warning('Prediction snapshot stale; waiting for fresh calculation.'); return
+            now=result['now']; seconds=result['seconds']; tick=result['tick']; price=result['price']; flow=result['flow']; count=result['count']
+            c=result['c']; candle_source=result['candle_source']; extra=result['extra']; spot=result['spot']; spot_error=result['spot_error']; fut=result['fut']; fut_error=result['fut_error']
+            probs=result['probs']; eff=result['eff']; sigma=result['sigma']; score=result['score']; e9=result['e9']; e21=result['e21']
+            st.caption(f"Prediction input age: {time.time()-tick[0]:.2f}s • Compute: {result['ms']:.1f} ms • Snapshot age: {time.time()-result['completed']:.2f}s • Updates: {updates}")
+            st.caption('Event-driven engine: up to 4 calculations/sec; 2-second dashboard refresh. Prediction uses the snapshot price below.')
+            st.write(f'Prediction reference price: ${price:,.2f}')
+            st.write('60-second executed trade imbalance: '+(f'{flow:+.1%} ({count} trades)' if flow is not None else 'warming up / unavailable'))
+            st.caption('Historical candle source: '+candle_source)
+            with st.expander('Additional market information',expanded=True):
+                st.dataframe(pd.DataFrame([{'Signal':k,'Value':round(v,6)} for k,v in extra.items()]),hide_index=True)
+                st.caption('Depth: +/- 10 basis points; CVD in BTC; flow and depth are signed fractions. Kraken comparison and futures metrics are context only. Kraken ticker freshness measures receipt, not exchange event time.')
+                if spot is None: st.caption('Kraken spot: '+str(spot_error))
+                if fut is None: st.caption('Kraken futures: '+str(fut_error))
+                if 'depth' not in extra: st.caption('Order book unavailable / warming up')
+                if 'flow_300' not in extra: st.caption('Five-minute trade coverage incomplete')
+            with st.expander('Liquidity sweep radar',expanded=True):
+                if 'sweep_signal' not in extra: st.caption('Warming up: requires 5.5 minutes of retained Coinbase trades.')
+                else:
+                    st.write(f"Recent high ${extra['sweep_high']:,.2f} | low ${extra['sweep_low']:,.2f}")
+                    signal=extra['sweep_signal']
+                    st.write('Bullish low sweep / reclaim' if signal>0 else 'Bearish high sweep / rejection' if signal<0 else 'No recent confirmed price-pattern sweep')
+                    if signal: st.caption('Trade-flow confirmation: '+('Yes' if extra.get('sweep_confirmed') else 'No'))
+                st.caption('Coinbase price-pattern proxy; cannot observe hidden stops or prove liquidations. Experimental thresholds.')
+            with st.expander('Pressure intelligence engine',expanded=True):
+                rows=[]
+                for n in (1,5,15,30,60,300):
+                    key=f'pressure_ratio_{n}'
+                    if key in extra:
+                        ratio=extra[key]
+                        rows.append({'Window':f'{n}s','Buy BTC':round(extra[f'pressure_buy_{n}'],4),'Sell BTC':round(extra[f'pressure_sell_{n}'],4),'Buy share':f'{(ratio+1)/2:.1%}','Trades':extra[f'pressure_count_{n}']})
+                    else: rows.append({'Window':f'{n}s','Buy share':'Warming up / unavailable'})
+                st.dataframe(pd.DataFrame(rows).fillna(''),hide_index=True)
+                if 'pressure_acceleration' in extra: st.metric('5s pressure acceleration',f"{extra['pressure_acceleration']:+.2f}")
+                if 'pressure_signal' in extra:
+                    signal=extra['pressure_signal']
+                    st.metric('Pressure signal','Bullish' if signal>=.15 else 'Bearish' if signal<=-.15 else 'Neutral / mixed',f'{signal:+.2f}',delta_color='off')
+                    flags=[name for key,name in [('pressure_absorption','Possible absorption'),('pressure_divergence','Price/flow divergence'),('pressure_exhaustion','Possible exhaustion'),('pressure_reversal','Pressure reversal')] if extra.get(key)]
+                    st.write(' | '.join(flags) if flags else 'No flagged pressure pattern')
+                else: st.caption('Waiting for at least 60 seconds of retained trade history and sufficient trades.')
+                st.caption('Coinbase executed taker volume only. Experimental thresholds; absorption and exhaustion are proxies. Pressure has at most 5% hybrid weight; neutral signals do not alter the baseline.')
+            with st.expander('Price action intelligence',expanded=True):
+                labels={0:'None',1:'Bullish engulfing',-1:'Bearish engulfing',2:'Hammer',-2:'Shooting star',3:'Doji'}
+                directions={-1:'Bearish',0:'Mixed',1:'Bullish'}
+                rows=[]
+                for n in (1,5,15,30):
+                    k=f'chart_{n}m_'
+                    if k+'structure' not in extra: continue
+                    rows.append({'Chart':f'{n}m','Structure':directions[extra[k+'structure']], 'BOS':directions[extra[k+'bos']] if extra[k+'bos'] else 'None','CHoCH':directions[extra[k+'choch']] if extra[k+'choch'] else 'None','Pattern':labels[extra[k+'pattern']], 'Support':round(extra[k+'support'],2),'Resistance':round(extra[k+'resistance'],2)})
+                if rows: st.dataframe(pd.DataFrame(rows),hide_index=True)
+                else: st.caption('Waiting for valid closed OHLC bars.')
+                if 'chart_signal' in extra: st.metric('Chart signal',directions[int(np.sign(extra['chart_signal']))] if abs(extra['chart_signal'])>=.15 else 'Mixed',f"{extra['chart_signal']:+.2f}",delta_color='off')
+                st.caption('Closed candles only; two-bar pivot confirmation. Higher timeframes require more complete history. Experimental 5% blend; not calibrated odds.')
+            st.metric('Hybrid direction','UP' if probs['Hybrid']>=.5 else 'DOWN',f"UP model estimate {probs['Hybrid']:.1%}",delta_color='off')
+            st.caption('Not calibrated odds. V3.5 adds an experimental 5% chart blend when directional; V3.4 baseline is retained. Weights are not trained.')
+            st.write(f"Regime: {'Trending' if eff>=.30 else 'Mixed / choppy'} | Momentum votes {score:+d}/6 | Volatility {sigma:.3%}/min")
+            st.dataframe(pd.DataFrame([{'Model':k,'Direction':'UP' if p>=.5 else 'DOWN','UP estimate':f'{p:.1%}'} for k,p in probs.items()]),hide_index=True)
+            st.metric('Distance to target',f'${price-target:+,.2f}')
+            if flow is None or abs(probs['Hybrid']-.5)<.1 or len({p>=.5 for p in probs.values()})>1: st.warning('Incomplete or mixed evidence; observation only.')
+            if tracking:
+                try: record(hour.isoformat(),int(seconds//300),probs,target,source+' | '+candle_source,now.isoformat(),extra)
+                except sqlite3.Error as e: st.warning(f'Logging unavailable: {e}')
+            chart=pd.DataFrame({'Historical close':c,'EMA 9':e9,'EMA 21':e21}).tail(120); st.line_chart(chart)
+            st.caption('Labeled historical exchange candles drive trend and volatility. Chainlink spot stream is not an exact reconstruction of settlement averages. Verify official target and result.')
+        dashboard()
+        with st.expander('Paper accuracy tracker'):
+            try:
+                h=history()
+                if h.empty: st.info('No predictions recorded yet.')
+                else:
+                    pending=h[(h.outcome.isna()) & (pd.to_datetime(h.hour,utc=True)+pd.Timedelta(hours=1)<=pd.Timestamp.now(tz='UTC'))]
+                    if not pending.empty:
+                        market=st.selectbox('Completed hour (UTC)',pending.hour.unique()); result=st.radio('Official resolved outcome',['UP','DOWN'],horizontal=True)
+                        if st.button('Record verified result'):
+                            with db() as con: con.execute('UPDATE forecasts SET outcome=? WHERE hour=? AND outcome IS NULL',(int(result=='UP'),market))
+                            st.rerun()
+                    settled=h.dropna(subset=['outcome']).copy()
+                    if not settled.empty:
+                        settled['correct']=((settled.p>=.5)==(settled.outcome==1)).astype(float); settled['brier']=(settled.p-settled.outcome)**2
+                        # Separate lead time and source; repeated snapshots within one hour are correlated.
+                        st.dataframe(settled.groupby(['source','bucket','model']).agg(n=('correct','size'),accuracy=('correct','mean'),brier=('brier','mean')).reset_index(),hide_index=True)
+                    with db() as con: features=pd.read_sql_query('SELECT * FROM features',con)
+                    st.download_button('Export market features CSV',features.to_csv(index=False),'btc_features.csv','text/csv')
+                    st.download_button('Export forecast history CSV',h.to_csv(index=False),'btc_forecasts.csv','text/csv')
+                    st.caption('Enter official results manually. Bucket is floor(minutes remaining / 5). Compare same source and lead-time bucket; snapshots across buckets are correlated.')
+            except sqlite3.Error as e: st.warning(f'Tracker unavailable: {e}')
