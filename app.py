@@ -1633,6 +1633,50 @@ def countdown_status592(window,end,now,invalid=False):
     return 'Window ended'
 
 
+def trend_legs60(batch):
+    """Ordered material endpoint moves, not cumulative uncertainty extrema."""
+    if not batch or not batch.get('visual'): return []
+    f=batch['f']; origin=float(f['stamp']); end=float(batch['end'])
+    points=[(origin,float(f['p']))]+[(float(r['due']),float(r['pred'])) for r in sorted(batch['visual'],key=lambda r:r['due']) if origin<r['due']<end]
+    # Merge small wiggles; a reversal needs at least 3 percentage points.
+    pivots=[0]; direction=0; extreme=0
+    for i in range(1,len(points)):
+        delta=points[i][1]-points[extreme][1]
+        if direction==0:
+            if abs(delta)>=.03: direction=1 if delta>0 else -1; extreme=i
+        elif direction*delta>0: extreme=i
+        elif direction*delta<=-.03:
+            pivots.append(extreme); direction=-direction; extreme=i
+    if extreme>pivots[-1]: pivots.append(extreme)
+    def window(i):
+        # Adjacent endpoint midpoints delimit a coarse observation bin.
+        t=points[i][0]; a=(points[i-1][0]+t)/2 if i else t
+        b=(t+points[i+1][0])/2 if i+1<len(points) else t
+        return (max(0,int(math.ceil(end-a))),max(0,int(math.floor(end-b))))
+    legs=[]
+    for a,b in zip(pivots,pivots[1:]):
+        t,p=points[a]; u,q=points[b]; side='UP' if q>p else 'DOWN'
+        entry=p if side=='UP' else 1-p; exit=q if side=='UP' else 1-q
+        # Midpoint forecasts are not executable ask/bid estimates.
+        if exit-entry>=.03:
+            legs.append(dict(side=side,entry=entry,exit=exit,entry_window=window(a),exit_window=window(b),start=t,finish=u))
+    return legs[:2]
+
+
+def trend_cards60(batch,now,invalid=False):
+    from html import escape
+    legs=trend_legs60(batch); cards=[]
+    for i in range(2):
+        if i>=len(legs):
+            cards.append(f'<div style="border:1px solid rgba(128,128,128,.35);border-radius:12px;padding:12px;min-height:190px;box-sizing:border-box"><strong>Predicted trend #{i+1}</strong><p>No supported distinct movement projected.</p></div>'); continue
+        r=legs[i]; color='#16a34a' if r['side']=='UP' else '#dc2626'
+        status=countdown_status592(r['entry_window'],batch['end'],now,invalid)
+        peakstatus=countdown_status592(r['exit_window'],batch['end'],now,invalid)
+        cards.append(f'''<div style="border:1px solid rgba(128,128,128,.35);border-radius:12px;padding:12px;min-height:190px;box-sizing:border-box;font-variant-numeric:tabular-nums"><strong>Predicted trend #{i+1} · <span style="color:{color}">{r['side']}</span></strong><div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px"><div><small>Paper entry midpoint</small><div style="font-size:30px;font-weight:700">{r['entry']:.1%}</div><small>Entry · countdown</small><div style="font-weight:650">{countdown_label592(r['entry_window'])}</div><small>{escape(status)}</small></div><div><small>Paper cash-out midpoint</small><div style="font-size:30px;font-weight:700">{r['exit']:.1%}</div><small>Peak · countdown</small><div style="font-weight:650">{countdown_label592(r['exit_window'])}</div><small>{escape(peakstatus)}</small></div></div><div style="margin-top:8px;font-size:13px">Projected move +{(r['exit']-r['entry'])*100:.1f} pp · endpoint separation {r['finish']-r['start']:.0f}s</div></div>''')
+    st.html('<div style="display:grid;gap:8px">'+''.join(cards)+'</div>')
+    st.caption('Ordered endpoint scenarios, not trained turning-point times. Countdown bins are coarse; midpoint levels exclude spreads and fees. Paper observation only.')
+
+
 def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fresh quotes.', origin_label='Published', batch=None, live_now=None, invalid=False):
     # Fixed-size, server-rendered SVG; no browser scripts or additional dependencies.
     from html import escape
@@ -1657,18 +1701,7 @@ def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fres
             parts.append(f'<circle cx="{x(t):.2f}" cy="{y(v):.2f}" r="4" fill="{color}"><title>{v:.1%} · {t:.0f}s</title></circle>')
     if not valid: parts.append(f'<text x="224" y="100" text-anchor="middle" fill="currentColor" font-size="12">{escape(message)}</text>')
     parts.append('</svg>')
-    low=min((r['low'] for r in valid),default=None); high=max((r['high'] for r in valid),default=None)
-    fmt=lambda v:'—' if v is None else f'{v:.1%}'
-    cards=[]
-    windows=countdown_windows592(batch)
-    for name,lo,hi in [('UP',low,high),('DOWN',None if high is None else 1-high,None if low is None else 1-low)]:
-        lw,hw=windows.get(name,(None,None))
-        def timing(label,win):
-            status=countdown_status592(win,batch['end'],live_now,invalid) if batch and live_now is not None else 'Unavailable'
-            return f'<div style="font-size:12px;opacity:.8">{label}</div><div style="font-size:19px;font-weight:650">{countdown_label592(win)}</div><div style="font-size:12px;opacity:.75;min-height:20px">{status}</div>'
-        cards.append(f'<div style="border:1px solid rgba(128,128,128,.35);border-radius:12px;padding:10px;min-height:300px;box-sizing:border-box;min-width:0"><div style="font-size:13px;opacity:.8">Estimated {name} low</div><div style="font-size:34px;font-weight:700">{fmt(lo)}</div>{timing("Potential entry · countdown",lw)}<div style="font-size:13px;opacity:.8;margin-top:8px">Estimated {name} high</div><div style="font-size:34px;font-weight:700">{fmt(hi)}</div>{timing("Projected peak · countdown",hw)}</div>')
-    st.html('<div style="font-variant-numeric:tabular-nums"><div style="text-align:center;font-size:13px;margin-bottom:10px"><span style="color:#16a34a">● UP forecast</span> &nbsp; <span style="color:#dc2626">● DOWN forecast</span></div><div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">'+''.join(cards)+'</div></div>')
-    st.caption("Countdown windows are locked coarse intervals from forecast origin to the first horizon estimating the extreme. Timing is uncalibrated; an active window is not a confirmed entry or fill.")
+    trend_cards60(batch,live_now if live_now is not None else now,invalid)
     cross_summary59(batch)
     st.html(''.join(parts))
     st.caption('Locked forecast from publication time. Dashed lines connect estimated endpoints; highs/lows are estimated extrema, not executable quotes.')
@@ -1746,7 +1779,7 @@ def cross_summary59(batch):
 
 def price_panel58(radar,row,n,now,data):
     state=st.session_state.setdefault('price58',{'pending':{},'done':[],'latest':{}}); pending=state['pending']; done=state['done']; latest=state['latest']
-    st.markdown('**Independent market percentage forecast**')
+    st.markdown('**Current round · Predictive Trend Intelligence**')
     # Resolve against sampled midpoint history, never extrapolate through settlement or missing data.
     for key,r in list(pending.items()):
         if r['n']!=n: continue
@@ -1824,7 +1857,7 @@ def price_panel58(radar,row,n,now,data):
 
 
 def next_price_panel583(radar,row,n,now,start):
-    st.markdown('**Next-round independent market percentage forecast**')
+    st.markdown('**Next round · Predictive Trend Intelligence**')
     begin=start.timestamp(); end=begin+60*n
     state=st.session_state.setdefault('price591_pre',{})
     for key in list(state):
@@ -2045,8 +2078,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V5.9.2 · 5m / 15m / 1h',page_icon='📈')
-    st.title('BTC Hybrid V5.9.2 · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V6.0 · 5m / 15m / 1h',page_icon='📈')
+    st.title('BTC Hybrid V6.0 · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     legacy_enabled=st.checkbox('Show legacy hourly research (optional)',value=False)
