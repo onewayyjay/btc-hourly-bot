@@ -1597,6 +1597,50 @@ def price_prediction58(f,h,records,n):
             return center,low,high,'Historical analog · 25 samples'
     return center,low,high,'Heuristic · uncalibrated'
 
+def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fresh quotes.'):
+    # Fixed-size, server-rendered SVG; no browser scripts or additional dependencies.
+    from html import escape
+    w,h=420,220; left,right,top,bottom=43,405,12,190
+    horizon=max(PRICE_HORIZONS58[n]); x=lambda t:left+(right-left)*max(0,min(1,t/horizon))
+    y=lambda p:bottom-(bottom-top)*max(0,min(1,p))
+    parts=[f'<svg role="img" aria-label="Independent UP and DOWN midpoint forecasts" viewBox="0 0 {w} {h}" style="width:100%;height:230px;display:block" xmlns="http://www.w3.org/2000/svg">']
+    for pct in (0,20,40,60,80,100):
+        yy=y(pct/100); parts.append(f'<path d="M{left} {yy}H{right}" stroke="currentColor" opacity=".14"/><text x="{left-5}" y="{yy+4}" fill="currentColor" text-anchor="end" font-size="11">{pct}%</text>')
+    parts.append(f'<text x="{left}" y="210" fill="currentColor" font-size="11">Published</text>')
+    for t in PRICE_HORIZONS58[n]:
+        if t<max(PRICE_HORIZONS58[n])/4: continue
+        label=f'{t//60}m' if t%60==0 else f'{t}s'
+        parts.append(f'<text x="{x(t)}" y="210" fill="currentColor" text-anchor="{"end" if t==horizon else "middle"}" font-size="11">{label}</text>')
+    valid=sorted(forecasts,key=lambda r:r['due'])
+    for side,color in [('up','#16a34a'),('down','#dc2626')]:
+        if f is None: continue
+        pts=[(0,f['p'] if side=='up' else f['down'])]+[(r['due']-now,r['pred'] if side=='up' else 1-r['pred']) for r in valid]
+        coords=' '.join(f'{x(t):.2f},{y(v):.2f}' for t,v in pts)
+        parts.append(f'<polyline points="{coords}" fill="none" stroke="{color}" stroke-width="2.5" stroke-dasharray="5 4"/>')
+        for t,v in pts:
+            parts.append(f'<circle cx="{x(t):.2f}" cy="{y(v):.2f}" r="4" fill="{color}"><title>{v:.1%} · {t:.0f}s</title></circle>')
+    if not valid: parts.append(f'<text x="224" y="100" text-anchor="middle" fill="currentColor" font-size="12">{escape(message)}</text>')
+    parts.append('</svg>')
+    low=min((r['low'] for r in valid),default=None); high=max((r['high'] for r in valid),default=None)
+    fmt=lambda v:'—' if v is None else f'{v:.1%}'
+    cards=[]
+    for name,lo,hi in [('UP',low,high),('DOWN',None if high is None else 1-high,None if low is None else 1-low)]:
+        cards.append(f'<div style="border:1px solid rgba(128,128,128,.35);border-radius:12px;padding:10px;height:190px;box-sizing:border-box;min-width:0"><div style="font-size:13px;opacity:.8">Estimated {name} low</div><div style="font-size:34px;font-weight:700">{fmt(lo)}</div><div style="font-size:13px;opacity:.8;margin-top:8px">Estimated {name} high</div><div style="font-size:34px;font-weight:700">{fmt(hi)}</div></div>')
+    st.html('<div style="font-variant-numeric:tabular-nums">'+''.join(parts)+'<div style="text-align:center;font-size:13px;margin-bottom:10px"><span style="color:#16a34a">● UP forecast</span> &nbsp; <span style="color:#dc2626">● DOWN forecast</span></div><div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">'+''.join(cards)+'</div></div>')
+    st.caption('Locked forecast from publication time. Dashed lines connect estimated endpoints; highs/lows are estimated extrema, not executable quotes.')
+
+PRICE_LIMIT582={5:2,15:3,60:4}
+PRICE_SPACING582={5:45,15:120,60:300}
+
+def publish_gate582(batch,f,n,now):
+    if batch is None: return True
+    if batch['count']>=PRICE_LIMIT582[n] or now-batch['created']<PRICE_SPACING582[n]: return False
+    # Only replace the entire forecast on a material midpoint or velocity change,
+    # or when the settlement reference becomes available / materially changes.
+    prior=batch['f']
+    return (abs(f['p']-prior['p'])>=.08 or abs(f['velocity']-prior['velocity'])*30>=.08
+            or (f['verified'] and (not prior['verified'] or abs(f['settle']-prior['settle'])>=.12)))
+
 def price_panel58(radar,row,n,now,data):
     state=st.session_state.setdefault('price58',{'pending':{},'done':[],'latest':{}}); pending=state['pending']; done=state['done']; latest=state['latest']
     st.markdown('**Independent market percentage forecast**')
@@ -1615,30 +1659,49 @@ def price_panel58(radar,row,n,now,data):
                         pending.pop(key,None); break
         if key in pending and now>r['due']+8: pending.pop(key,None)
     if len(done)>6000: del done[:-6000]
-    if not row: st.caption('Waiting for fresh quotes.'); return
-    settle=None
-    start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min'); opening=opening_feed_v57(); target,_=opening.get(n,start)
-    with radar.feed.lock: tick=radar.feed.oracle
-    if n==60: tick=opening.hourly(start)
-    if target and tick and data is not None:
-        sigma=float(np.log(data[0].close).diff().dropna().tail(60).std())
-        settle=settlement_read(tick[1],target[0],row[0]['end']-now,now-tick[0],sigma,None)
-    f=price_features58(row,n,now,settle)
-    if f is None: st.caption('Collecting continuous fresh midpoint observations.'); return
-    slug=row[0]['slug']; table=[]
-    for h in PRICE_HORIZONS58[n]:
-        if f['remaining']<=h+8: continue
-        key=(n,h); old=latest.get(key)
-        # Fixed snapshots for each horizon: no moving goalposts during evaluation.
-        if not old or old['slug']!=slug or (now>=old['due'] and key not in pending):
-            center,low,high,method=price_prediction58(f,h,done,n)
-            old=dict(n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
-            pending[key]=old; latest[key]=old
-        table.append({'Horizon':f'{h}s','UP forecast':f"{old['pred']:.1%}",'UP low–high':f"{old['low']:.1%}–{old['high']:.1%}",'DOWN forecast*':f"{1-old['pred']:.1%}",'DOWN low–high*':f"{1-old['high']:.1%}–{1-old['low']:.1%}",'Due in':f"{max(0,int(old['due']-now))}s",'Model':old['method']})
-    st.caption(f"Live midpoint UP {f['p']:.1%} / DOWN {f['down']:.1%} · settlement reference {'available' if f['verified'] else 'unavailable'}")
-    if table: st.dataframe(pd.DataFrame(table),hide_index=True,use_container_width=True,height=218)
-    else: st.caption('Too close to expiration for a full forecast horizon.')
-    st.caption('*DOWN is the complement of the modeled UP midpoint, not an independently fitted quote. Low/high are estimated sampled path extremes, not confidence bounds or executable prices.')
+    rounds=state.setdefault('rounds582',{})
+    end=(int(now)//(60*n)+1)*60*n
+    batch=rounds.get(n)
+    if batch and batch['end']!=end:
+        rounds.pop(n,None); batch=None
+    f=None; slug=None
+    if row and abs(row[0]['end']-end)<2:
+        slug=row[0]['slug']; settle=None
+        start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min'); opening=opening_feed_v57(); target,_=opening.get(n,start)
+        with radar.feed.lock: tick=radar.feed.oracle
+        if n==60: tick=opening.hourly(start)
+        if target and tick and data is not None:
+            sigma=float(np.log(data[0].close).diff().dropna().tail(60).std())
+            settle=settlement_read(tick[1],target[0],row[0]['end']-now,now-tick[0],sigma,None)
+        f=price_features58(row,n,now,settle)
+    if f is not None:
+        horizons=[h for h in PRICE_HORIZONS58[n] if f['remaining']>h+8]
+        if horizons and publish_gate582(batch,f,n,now):
+            count=1 if batch is None else batch['count']+1
+            visual=[]
+            for h in horizons:
+                center,low,high,method=price_prediction58(f,h,done,n)
+                r=dict(n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
+                pending[(n,end,count,h)]=r
+                visual.append(dict(r))
+            batch=dict(end=end,count=count,created=now,f=dict(f),visual=visual,slug=slug)
+            rounds[n]=batch
+    count=batch['count'] if batch else 0
+    st.caption(f"Prediction {count} of {PRICE_LIMIT582[n]} · {PRICE_LIMIT582[n]-count} remaining this round")
+    if batch:
+        visual=batch['visual']; original=batch['f']; age=max(0,int(now-batch['created']))
+        expired=now>=max(r['due'] for r in visual)
+        changed=f is not None and (abs(f['p']-original['p'])>=.08 or abs(f['velocity']-original['velocity'])*30>=.08 or (original['verified'] and (not f['verified'] or abs(f['settle']-original['settle'])>=.12)))
+        status='Expired · historical forecast' if expired else 'Stale data · locked forecast' if f is None else 'Conditions changed · locked forecast' if changed else 'Active · locked forecast'
+        st.caption(f"{status} · published {age}s ago · {'settlement reference available' if original['verified'] else 'settlement reference unavailable at publication'}")
+        price_visual581(original,visual,original['stamp'],n)
+        with st.expander('Detailed locked percentage forecast table',expanded=False):
+            table=[{'Horizon':f"{r['h']}s",'UP forecast':f"{r['pred']:.1%}",'UP low–high':f"{r['low']:.1%}–{r['high']:.1%}",'DOWN forecast*':f"{1-r['pred']:.1%}",'DOWN low–high*':f"{1-r['high']:.1%}–{1-r['low']:.1%}",'Model':r['method']} for r in visual]
+            st.dataframe(pd.DataFrame(table),hide_index=True,use_container_width=True,height=218)
+    else:
+        st.caption('Waiting for sufficient fresh observations. No prediction published.')
+        price_visual581(n=n)
+    st.caption('DOWN is the complement of modeled UP midpoint. Limits apply per app session and active round; forecasts cover listed horizons, not necessarily the entire remaining round.')
     r=[x for x in done if x['n']==n]
     if r:
         st.caption(f"Completed {len(r)} · endpoint MAE {100*np.mean([abs(x['pred']-x['actual']) for x in r]):.2f} pp vs unchanged-price baseline {100*np.mean([abs(x['p']-x['actual']) for x in r]):.2f} pp")
@@ -1680,7 +1743,7 @@ def radar_panel():
                 with st.container(height=160):
                     st.markdown('**Major movement radar · paper scenarios**')
                     scenario_panel(radar,row if current_valid else None,n,bias,now,shares,fee,forecast_data)
-                with st.container(height=380):
+                with st.container(height=620):
                     price_panel58(radar,row if current_valid else None,n,now,forecast_data)
                 st.markdown('#### Next-round settlement forecast')
                 with st.container(height=340):
@@ -1793,8 +1856,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V5.8 · 5m / 15m / 1h',page_icon='📈')
-    st.title('BTC Hybrid V5.8 · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V5.8.2 · 5m / 15m / 1h',page_icon='📈')
+    st.title('BTC Hybrid V5.8.2 · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     legacy_enabled=st.checkbox('Show legacy hourly research (optional)',value=False)
