@@ -1067,6 +1067,92 @@ def next_settlement_forecast(price,sigma,lead,n,bias,extra,history=None,correcti
 def forecast_chart(df):
     return chart_intelligence(df)
 
+# V5: independently evaluated Coinbase candle research model. No trading actions.
+def ml5_features(df):
+    d=df[['open','high','low','close','volume']].apply(pd.to_numeric,errors='coerce').sort_index().asfreq('min')
+    d=d.where(np.isfinite(d)); c=np.log(d.close.where(d.close>0)); r=c.diff(); v=d.volume.where(d.volume>=0)
+    x=pd.DataFrame(index=d.index)
+    for k in (1,2,3,5,10,15,30): x[f'return{k}']=c.diff(k)
+    for k in (5,15,30): x[f'vol{k}']=r.rolling(k).std()
+    x['acceleration']=r.rolling(3).mean()-r.rolling(10).mean()
+    x['range']=np.log(d.high.where(d.high>0)/d.low.where(d.low>0)).rolling(5).mean()
+    x['body']=np.log(d.close/d.open).rolling(3).mean()
+    x['volume_ratio']=v.rolling(3).mean()/(v.rolling(30).mean()+1e-12)
+    x['vwap_gap']=np.log(d.close/(d.close.mul(v).rolling(15).sum()/v.rolling(15).sum()))
+    x['efficiency']=c.diff(10)/(r.abs().rolling(10).sum()+1e-12)
+    x['position']=(d.close-d.low.rolling(15).min())/(d.high.rolling(15).max()-d.low.rolling(15).min()+1e-12)
+    return x.replace([np.inf,-np.inf],np.nan)
+
+def ml5_dataset(df):
+    d=df.sort_index().asfreq('min'); x=ml5_features(d)
+    # t is candle OPEN timestamp. At boundary B, last usable candle is B-2min.
+    # Its close is B-1min, available before the 10-second checkpoint.
+    y=np.log(d.close.shift(-6)/d.open.shift(-2))
+    valid=d.close.notna().rolling(7).sum().shift(-6)==7
+    mask=(x.index.minute%5==3)&valid
+    return x.assign(move=y).loc[mask].dropna()
+
+def ml5_train(df):
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.linear_model import LogisticRegression,Ridge
+    from sklearn.metrics import brier_score_loss,mean_absolute_error
+    a=ml5_dataset(df); n=len(a)
+    if n<1000: raise ValueError(f'Only {n} valid historical rounds; need 1000 or more.')
+    cut=int(n*.8); train=a.iloc[:cut-2]; test=a.iloc[cut:]; X=train.drop(columns='move'); T=test.drop(columns='move'); y=(train.move>=0).astype(int); Y=(test.move>=0).astype(int)
+    if y.nunique()<2: raise ValueError('Training labels lack both directions.')
+    clf=make_pipeline(StandardScaler(),LogisticRegression(C=.1,max_iter=1000)); reg=make_pipeline(StandardScaler(),Ridge(alpha=100.))
+    clf.fit(X,y); reg.fit(X,train.move); p=clf.predict_proba(T)[:,1]; pred=reg.predict(T)
+    cont=(T.return5>=0).astype(int); rev=1-cont; majority=int(y.mean()>=.5)
+    metrics={'train':len(train),'test':len(test),'accuracy':float(np.mean((p>=.5)==Y)), 'continuation':float(np.mean(cont==Y)), 'reversal':float(np.mean(rev==Y)), 'majority':float(np.mean(majority==Y)), 'brier':float(brier_score_loss(Y,p)), 'mae_bps':float(mean_absolute_error(test.move,pred)*10000),'flat_bps':float(np.mean(abs(test.move))*10000),'test_start':str(test.index[0]),'test_end':str(test.index[-1])}
+    # No refit on held-out data: live model is exactly the evaluated model.
+    return clf,reg,metrics
+
+@st.cache_data(ttl=86400,show_spinner=False)
+def ml5_download(day):
+    import time as _time
+    end=pd.Timestamp(day,tz='UTC'); start=end-pd.Timedelta(days=14); rows=[]; cursor=start
+    while cursor<end:
+        stop=min(cursor+pd.Timedelta(minutes=299),end)
+        for attempt in range(3):
+            try:
+                resp=requests.get(BASE+'/candles',params={'granularity':60,'start':cursor.isoformat(),'end':stop.isoformat()},timeout=10); resp.raise_for_status(); batch=resp.json()
+                if not isinstance(batch,list): raise ValueError('Unexpected candle response')
+                rows.extend(batch); break
+            except (requests.RequestException,ValueError):
+                if attempt==2: raise
+                _time.sleep(1+attempt)
+        cursor=stop; _time.sleep(.15)
+    d=pd.DataFrame(rows,columns=['time','low','high','open','close','volume']); d['time']=pd.to_datetime(d.time,unit='s',utc=True)
+    d=d.drop_duplicates('time').set_index('time').sort_index().apply(pd.to_numeric,errors='coerce')
+    return d.loc[(d.index>=start)&(d.index<end)]
+
+def ml5_training_panel():
+    st.markdown('### V5.0 · Five-minute machine learning research')
+    st.caption('Train on 14 days of Coinbase BTC/USD minute candles (~4,000 possible rounds). Labels are exchange candle outcomes, not verified Polymarket outcomes. Training is optional and may take multiple API requests.')
+    if st.button('Train / evaluate V5 model',key='ml5_train'):
+        try:
+            with st.spinner('Downloading completed historical candles and fitting models…'):
+                d=ml5_download(pd.Timestamp.now(tz='UTC').strftime('%Y-%m-%d')); st.session_state['ml5_model']=ml5_train(d)
+        except Exception as e: st.error('Training unavailable: '+str(e))
+    model=st.session_state.get('ml5_model')
+    if model:
+        m=model[2]; st.write(f"Chronological holdout: {m['train']} training / {m['test']} test rounds; {m['test_start']} to {m['test_end']}")
+        st.write(f"ML accuracy {m['accuracy']:.1%} | continuation {m['continuation']:.1%} | reversal {m['reversal']:.1%} | majority baseline {m['majority']:.1%}")
+        st.write(f"Brier {m['brier']:.4f} (50% baseline 0.25) | movement MAE {m['mae_bps']:.2f} bps vs zero movement {m['flat_bps']:.2f} bps")
+        if m['accuracy']<=max(m['continuation'],m['reversal'],m['majority']) or m['brier']>=.25: st.warning('No demonstrated directional advantage over the simple baselines on this holdout.')
+    else: st.info('No trained model in this session. V4.6 remains available.')
+
+def ml5_live(df,start,source):
+    model=st.session_state.get('ml5_model');
+    if model is None: return None
+    if source!='Coinbase Exchange': return None
+    # Match the exact historical feature timestamp, never substitute a newer candle.
+    t=start-pd.Timedelta(minutes=2); f=ml5_features(df.loc[df.index<=t]); row=f.reindex([t])
+    if row.isna().any(axis=None): return None
+    clf,reg,_=model; p=float(clf.predict_proba(row)[0,1]); move=float(reg.predict(row)[0]); return p,move,float(row.return5.iloc[0])
+
+
 def next_settlement_panel(radar,n,now,bias,start,extra,data):
     st.markdown('**Next-round settlement forecast**')
     now=time.time()
@@ -1120,10 +1206,21 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
     st.caption(f"Illustrative opening range ${f['open_low']:,.2f}–${f['open_high']:,.2f} | closing range ${f['close_low']:,.2f}–${f['close_high']:,.2f}")
     st.caption(f"Experimental UP estimate {f['p_up']:.1%} • {lead:.0f}s to opening • {source} • volatility: {candle_source}. Not calibrated; ranges are not validated prediction intervals.")
     if proxy: st.warning('Proxy prices may differ from official settlement. Not an official target.')
+    ml=None
+    if n==5:
+        ml=ml5_live(df,start,candle_source)
+        if ml is None: st.caption('V5 ML: awaiting trained model and matching completed Coinbase candle (available in final minute).')
+        else:
+            p,move,recent=ml
+            st.markdown('**V5 learned forecast · Coinbase proxy research**')
+            st.metric('V5 direction','UP' if p>=.55 else 'DOWN' if p<=.45 else 'NEUTRAL')
+            st.caption(f'Model UP estimate {p:.1%} (uncalibrated) | predicted open-to-close move {move*10000:+.2f} bps | continuation {"UP" if recent>=0 else "DOWN"} | reversal {"DOWN" if recent>=0 else "UP"} | V4.6 {f["direction"]}')
+            st.caption(f'Illustrative closing price using V4.6 estimated opening: ${f["opening"]*math.exp(move):,.2f}.')
     checkpoint=forecast_checkpoint(lead)
     if checkpoint is not None:
         trials=st.session_state.setdefault('next46_trials',{})
         key=f'{n}:{int(start.timestamp())}:{checkpoint}'
+        if ml is not None: f.update(ml_p_up=ml[0],ml_direction='UP' if ml[0]>=.55 else 'DOWN' if ml[0]<=.45 else 'NEUTRAL',ml_closing=f['opening']*math.exp(ml[1]))
         trials.setdefault(key,dict(f,checkpoint=checkpoint,market_minutes=n,start=start.isoformat(),end=start.timestamp()+60*n,lead=lead,source=source,proxy=proxy,trend=bias['side'],reference=tick[1],outcome='Unresolved',actual_open=None,actual_close=None))
 
 def forecast_checkpoint(lead):
@@ -1152,6 +1249,10 @@ def next_trials_panel(now):
                 brier=sum((r['p_up']-int(r['outcome']=='UP'))**2 for r in rr)/len(rr)
                 st.caption(f"{label}: {sum(r['direction']==r['outcome'] for r in dd)}/{len(dd)} directional correct; {len(rr)-len(dd)} neutral; Brier {brier:.3f} (0.25 = constant 50% baseline).")
                 if n==5:
+                    mp=[r for r in rr if 'ml_p_up' in r]
+                    if mp:
+                        md=[r for r in mp if r['ml_direction']!='NEUTRAL']; vd=[r for r in mp if r['direction']!='NEUTRAL']
+                        st.caption(f'V5 vs V4.6 paired {len(mp)}: directional correct {sum(r["ml_direction"]==r["outcome"] for r in md)}/{len(md)} vs {sum(r["direction"]==r["outcome"] for r in vd)}/{len(vd)}; Brier {np.mean([(r["ml_p_up"]-int(r["outcome"]=="UP"))**2 for r in mp]):.3f} vs {np.mean([(r["p_up"]-int(r["outcome"]=="UP"))**2 for r in mp]):.3f}')
                     paired=[r for r in rr if 'v45_direction' in r]
                     if paired:
                         bd=[r for r in paired if r['v45_direction']!='NEUTRAL']; nd=[r for r in paired if r['direction']!='NEUTRAL']
@@ -1276,8 +1377,9 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V4.6',page_icon='📈')
-    st.title('BTC Hybrid V4.6'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V5.0',page_icon='📈')
+    st.title('BTC Hybrid V5.0'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    ml5_training_panel()
     radar_panel()
     st.divider()
     st.subheader('Original hourly predictor · legacy research only')
