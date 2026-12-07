@@ -1880,6 +1880,71 @@ def calibration601(records,n,h,origin,verified,stamp,p,raw):
     fitted=float(np.clip(np.median(ratios),0,1)); weight=len(rows)/(len(rows)+30)
     return (1-weight)*prior+weight*fitted,len(rows)
 
+# V6.1: regularized endpoint learning; chronological validation by distinct market rounds.
+def adaptive61(records,n,h,origin,verified,stamp,p,raw,base):
+    eligible=[r for r in records if r.get('n')==n and r.get('h')==h and r.get('origin')==origin and r.get('verified')==verified and r.get('due',float('inf'))+4<stamp and all(r.get(k) is not None for k in ('p','raw_pred','actual','slug'))]
+    rows=list({r['slug']:r for r in sorted(eligible,key=lambda r:r['due'])}.values())[-160:]
+    if len(rows)<40: return base,len(rows),'warming up'
+    def features(p,raw):
+        d=raw-p
+        return [1.,d,p-.5,d*abs(d)*4]
+    x=np.asarray([features(r['p'],r['raw_pred']) for r in rows]); y=np.asarray([r['actual']-r['p'] for r in rows]); anchors=np.asarray([r['p'] for r in rows]); raw_values=np.asarray([r['raw_pred'] for r in rows])
+    def fit(a,b): return np.linalg.solve(a.T@a+np.diag([.5,2.,2.,2.]),a.T@b)
+    cut=int(len(rows)*.7); w=fit(x[:cut],y[:cut]); validation=np.clip(anchors[cut:]+x[cut:]@w,.01,.99)
+    # Compare against the unchanged midpoint and the fixed prior, using untouched later rounds.
+    prior=CAL_PRIOR601[n]*(1 if verified else .85)
+    fixed=anchors[cut:]+prior*(raw_values[cut:]-anchors[cut:]); actual=anchors[cut:]+y[cut:]
+    err=np.mean(abs(validation-actual)); benchmark=min(np.mean(abs(fixed-actual)),np.mean(abs(anchors[cut:]-actual)))
+    if err>=.95*benchmark: return base,len(rows),'validation gate blocked'
+    w=fit(x,y); predicted=float(np.clip(p+np.asarray(features(p,raw))@w,.01,.99))
+    return float(np.clip(.5*base+.5*predicted,.01,.99)),len(rows),'validated blend'
+
+
+def replay61(frame):
+    # Offline midpoint-only replay. Forecast at t, resolve at t+15s, never cross rounds.
+    needed={'timestamp','slug','market_minutes','up_mid'}
+    if not needed.issubset(frame.columns): raise ValueError('CSV needs timestamp (Unix seconds), slug, market_minutes, up_mid (0–1).')
+    frame=frame[list(needed)].copy()
+    for k in ('timestamp','market_minutes','up_mid'): frame[k]=pd.to_numeric(frame[k],errors='raise')
+    if not np.isfinite(frame[['timestamp','market_minutes','up_mid']]).all().all() or not frame.up_mid.between(0,1).all() or not frame.market_minutes.isin([5,15,60]).all(): raise ValueError('Invalid timestamps, prices or market durations.')
+    records=[]
+    for (n,slug),g in frame.groupby(['market_minutes','slug']):
+        g=g.sort_values('timestamp').drop_duplicates('timestamp'); t=g.timestamp.to_numpy(); p=g.up_mid.to_numpy()
+        # One non-overlapping 15s forecast every 20s, requiring observed 5s history.
+        last=-float('inf')
+        for i in range(len(t)):
+            if t[i]-last<20: continue
+            j=np.searchsorted(t,t[i]-5,side='right')-1; k=np.searchsorted(t,t[i]+15)
+            if j<0 or k>=len(t) or t[i]-t[j]>6 or t[k]-t[i]>16 or np.max(np.diff(t[j:k+1]))>2: continue
+            raw=float(np.clip(p[i]+3*(p[i]-p[j]),.01,.99)); base=float(p[i]+CAL_PRIOR601[int(n)]*.85*(raw-p[i])); last=t[i]
+            records.append(dict(n=int(n),h=15,origin='replay',verified=False,slug=str(slug),p=float(p[i]),raw_pred=raw,actual=float(p[k]),due=float(t[k]),created=float(t[i]),baseline_pred=base))
+    records.sort(key=lambda r:r['created']); history=[]; out=[]
+    for r in records:
+        pred,count,status=adaptive61(history,r['n'],15,'replay',False,r['created'],r['p'],r['raw_pred'],r['baseline_pred']); history.append(r)
+        out.append(dict(r,pred=pred,status=status,training_rounds=count))
+    return pd.DataFrame(out)
+
+
+def learning_panel61():
+    with st.expander('Adaptive learning & historical replay · V6.1',expanded=False):
+        st.caption('Ridge regression on completed midpoint forecasts. Separate market, horizon and current/pre-opening models. Minimum 40 distinct rounds; later-round validation must beat fixed-prior and unchanged-price baselines by 5% before blending. Session-local learning; no orders.')
+        rows=st.session_state.get('price58',{}).get('done',[])+st.session_state.get('price59_pre_done',[])
+        if rows:
+            df=pd.DataFrame(rows); st.download_button('Export completed forecast observations',df.drop(columns=['samples'],errors='ignore').to_csv(index=False),'forecast_observations.csv','text/csv')
+        st.caption('Historical replay uses a simplified 5s momentum proxy and 15s endpoint, not the full live model. Upload real tick data; no dataset is bundled. Midpoint accuracy is not executable profit.')
+        upload=st.file_uploader('Historical tick CSV',type=['csv'],key='replay61_csv')
+        if upload is not None and st.button('Run chronological replay',key='replay61_run'):
+            try: st.session_state['replay61_result']=replay61(pd.read_csv(upload))
+            except Exception as e: st.error(str(e))
+        result=st.session_state.get('replay61_result')
+        if result is not None:
+            if result.empty: st.warning('No valid contiguous tick windows.')
+            else:
+                q=result.copy(); q['Adaptive MAE (pp)']=100*abs(q.pred-q.actual); q['Fixed MAE (pp)']=100*abs(q.baseline_pred-q.actual); q['Unchanged MAE (pp)']=100*abs(q.p-q.actual)
+                st.dataframe(q.groupby(['n','status'])[['Adaptive MAE (pp)','Fixed MAE (pp)','Unchanged MAE (pp)']].agg(['count','mean']),use_container_width=True)
+                st.download_button('Export replay results',q.to_csv(index=False),'replay_results.csv','text/csv')
+
+
 def calibrated_prediction601(f,h,records,n,ctx,lead=0,origin='current',learn_stamp=None):
     raw,lo,hi,method=cross_prediction59(f,h,records if origin=='current' else [],n,ctx,lead)
     p=f['p']; stamp=f['stamp'] if learn_stamp is None else learn_stamp
@@ -1893,7 +1958,8 @@ def calibrated_prediction601(f,h,records,n,ctx,lead=0,origin='current',learn_sta
         method+=' + micro/order flow' 
     k,count=calibration601(records,n,h,origin,f['verified'],stamp,p,raw)
     center=float(np.clip(p+k*(raw-p),.01,.99))
-    return center,min(lo,p,center),max(hi,p,center),method+f' · shrink {k:.0%} ({count} rounds)',raw,k,count
+    center,learn_n,status=adaptive61(records,n,h,origin,f['verified'],stamp,p,raw,center)
+    return center,min(lo,p,center),max(hi,p,center),method+f' · shrink {k:.0%} ({count} rounds) · ML {status} ({learn_n})',raw,k,count
 
 def cross_summary59(batch):
     c=(batch or {}).get('ctx'); v=(batch or {}).get('visual',[])
@@ -2042,7 +2108,7 @@ def next_price_panel583(radar,row,n,now,start):
                 for old in reversed(history[:-1]):
                     lo=min(r['low'] for r in old['visual']); hi=max(r['high'] for r in old['visual'])
                     st.caption(f"UP {lo:.1%}–{hi:.1%} / DOWN {1-hi:.1%}–{1-lo:.1%} · published {begin-old['created']:.0f}s before opening")
-        st.caption('Forecast horizons start at next opening. Upcoming quote extrapolation; no verified settlement reference or trained next-round model.')
+        st.caption('Forecast horizons start at next opening. Upcoming quote extrapolation; no verified settlement reference; adaptive endpoint model activates only after validation.')
     else:
         st.caption('Scanning within pre-opening window; waiting for a supported trend and fresh quotes.')
         price_visual581(n=n,origin_label='Opening (est.)')
@@ -2070,6 +2136,7 @@ def score_pre59(rows,now):
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB WebSocket · 250 ms quote sampling target · REST fallback · experimental micro-trend and order-flow forecasts; no profit guarantee.')
+    learning_panel61()
     radar=radar_feed_v601_fix()
     if 'radar_positions54' not in st.session_state: st.session_state.radar_positions54=[]
     with st.expander("Paper research settings",expanded=False):
