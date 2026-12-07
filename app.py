@@ -1094,11 +1094,11 @@ def cashout_display(plan, opened=False):
 def scalp_radar_display(row,n,bias,now,shares,fee,low,high,pre=False):
     if not row: return
     market,books,hist=row
-    st.markdown('**Pre-round contract radar**' if pre else '**Live entry / exit intelligence**')
+    st.markdown('**Next round · Dynamic Cash-Out Intelligence**' if pre else '**Current round · Dynamic Cash-Out Intelligence**')
     st.caption('Experimental quote-based projections from observed midpoint movement; not calibrated probabilities. No automatic orders.')
     for side,b in books.items():
         if not 0<=now-b['ts']<=15: continue
-        st.write(f"{side.upper()} · bid {b['bid']:.1%} / ask {b['ask']:.1%}")
+        st.write(f"{side.upper()} · current bid {b['bid']:.1%} / entry ask {b['ask']:.1%}")
         f=scalp_projection(hist,b,n,side,bias,now,market['end'],shares,fee,low,high,pre)
         if not f:
             st.caption('Awaiting sufficient fresh quote history / trend data.'); continue
@@ -1140,18 +1140,27 @@ def radar_panel():
                 st.caption('Completed-candle structure: '+({1:'Higher highs/lows',-1:'Lower highs/lows',0:'Mixed / unavailable'}[bias['structure']]))
                 if bias['pending']: st.caption(f"Pending {bias['pending']} • {bias['progress']:.0f}/{bias.get('wait',bias['confirm']*(2 if bias['pending']=='NEUTRAL' else 1))}s confirmation")
             else: st.caption('Sustained trend: warming up, missing history or stale BTC data')
+            row=rows.get(n)
+            current_end=start.timestamp()
+            st.markdown('#### Current market · live cash-out')
+            st.caption(f"{max(0,int(current_end-now))//60}:{max(0,int(current_end-now))%60:02d} remaining · closes {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')}")
+            current_valid=bool(row and abs(row[0]['end']-current_end)<2 and now<row[0]['end'] and all(0<=now-b['ts']<=15 for b in row[1].values()))
+            if current_valid:
+                st.caption(row[0]['slug'])
+                scalp_radar_display(row,n,bias,now,shares,fee,low,high)
+            else:
+                st.caption('Current-round cash-out unavailable: '+errors.get(n,'awaiting fresh active-market quotes'))
+            st.divider()
+            st.markdown('#### Next market · forecast and cash-out')
             next_settlement_panel(radar,n,now,bias,start,forecast_extra,forecast_data)
             upcoming_row=upcoming.get(n)
             if upcoming_row and abs(upcoming_row[0]['end']-(start+pd.Timedelta(minutes=n)).timestamp())<2 and now<start.timestamp():
                 scalp_radar_display(upcoming_row,n,bias,now,shares,fee,low,high,True)
             else: st.caption('Pre-round contract radar: '+upcoming_errors.get(n,'Upcoming quotes not available yet'))
             settlement_panel(radar,n,now,bias)
-            row=rows.get(n)
-            if not row: st.caption("Current contract: "+errors.get(n,'Discovering market / warming up')); continue
+            if not current_valid: continue
             m,books,hist=row
-            if now>=m['end'] or any(not 0<=now-b['ts']<=15 for b in books.values()): st.warning('Expired or stale quotes'); continue
-            st.caption(f"{m['slug']} • {int(m['end']-now)} seconds remaining")
-            scalp_radar_display(row,n,bias,now,shares,fee,low,high)
+            st.markdown('**Current market · paper positions and chart**')
             trend=trend_stage(hist,n,bias)
             if trend:
                 side,stage,fast,slow,change=trend
@@ -1219,8 +1228,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V5.6 · 15m / 1h',page_icon='📈')
-    st.title('BTC Hybrid V5.6 · 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V5.6.1 · 15m / 1h',page_icon='📈')
+    st.title('BTC Hybrid V5.6.1 · 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly predictor · legacy research only')
