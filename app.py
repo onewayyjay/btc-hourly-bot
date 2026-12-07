@@ -887,7 +887,7 @@ def settlement_panel(radar,n,now,bias):
         key=f'{n}:{int(start.timestamp())}'
         trials.setdefault(key,dict(market_minutes=n,start=start.isoformat(),end=end,lead=end-now,target=target,reference=oracle[1],p_up=result['p'],direction=result['side'] if abs(result['z'])>=1 else 'NEUTRAL',trend=bias['side'] if bias else 'Unavailable',health=result['health'],outcome='Unresolved'))
 
-def next_settlement_forecast(price, sigma, lead, n, bias, extra):
+def baseline_next_settlement_forecast(price, sigma, lead, n, bias, extra):
     """Experimental log-return forecast for [next open, next close].
     Shrunk, capped drift; no fitted parameters or calibrated probabilities.
     """
@@ -930,6 +930,71 @@ def next_settlement_forecast(price, sigma, lead, n, bias, extra):
     close_width=sigma*math.sqrt(n+lead/60)
     return dict(opening=opening,closing=closing,open_low=opening*math.exp(-open_width),open_high=opening*math.exp(open_width),close_low=closing*math.exp(-close_width),close_high=closing*math.exp(close_width),p_up=p,direction=side,health=health,score=score,signals=','.join(signals),delta=closing-opening,strength=strength,coverage=coverage,agreement=agreement)
 
+def predictive_exhaustion(bias, extra, sigma):
+    """Causal, volatility-normalized early warning; not a trained probability."""
+    def val(d,k):
+        x=d.get(k)
+        return float(x) if x is not None and math.isfinite(x) else None
+    primary=val(bias,'primary')
+    if primary is None or abs(primary)<max(2., .35*sigma*10000*math.sqrt(135/60)):
+        return dict(exhaustion_status='No established trend to assess',exhaustion_score=None,exhaustion_reasons='',exhaustion_groups=0,exhaustion_coverage=0,exhaustion_direction=0)
+    sign=1 if primary>0 else -1
+    fast,short=val(bias,'fast'),val(bias,'short')
+    scale=max(sigma*10000,1.)
+    # Compare nonoverlapping return rates rather than nested raw returns.
+    reasons=[]; groups=[]; available=0
+    if fast is not None and short is not None:
+        available+=1
+        recent=sign*short/(scale*math.sqrt(.5))
+        older=sign*(primary-short)/(scale*math.sqrt(105/60))
+        immediate=sign*fast/(scale*math.sqrt(5/60))
+        hit=older>.35 and recent<.35*older and immediate<.15
+        if hit: reasons.append('Price momentum decelerating'); groups.append('price')
+    a,b=val(extra,'pressure_ratio_5'),val(extra,'pressure_ratio_60')
+    c=val(extra,'pressure_ratio_30')
+    if a is not None and b is not None and c is not None:
+        available+=1
+        hit=(sign*b>.25 and sign*a<.10 and sign*c<sign*b-.15) or (sign*a<-.30 and sign*c<-.15)
+        if hit: reasons.append('Aggressive trade pressure fading or opposing'); groups.append('flow')
+    depth=val(extra,'depth')
+    if depth is not None:
+        available+=1
+        if sign*depth<-.30: reasons.append('Opposing displayed liquidity'); groups.append('book')
+    structure=val(bias,'structure')
+    chart=val(extra,'chart_1m_choch')
+    sweep=val(extra,'sweep_signal') if extra.get('sweep_confirmed') else None
+    if structure is not None or chart is not None or sweep is not None:
+        available+=1
+        if (chart is not None and sign*chart<0) or (sweep is not None and sign*sweep<0) or (structure is not None and sign*structure<0):
+            reasons.append('Opposing structure or confirmed sweep'); groups.append('structure')
+    # Price and structure are correlated: require flow or book corroboration for elevated risk.
+    count=len(groups); independent=('flow' in groups or 'book' in groups)
+    status='Insufficient exhaustion evidence' if available<2 else 'High exhaustion risk' if count>=3 and independent and 'price' in groups else 'Elevated exhaustion risk' if count>=2 and independent and ('price' in groups or 'structure' in groups) else 'Early warning' if count else 'No exhaustion warning'
+    return dict(exhaustion_status=status,exhaustion_score=count/available if available else None,exhaustion_reasons='; '.join(reasons),exhaustion_groups=count,exhaustion_coverage=available,exhaustion_direction=sign)
+
+
+def next_settlement_forecast(price, sigma, lead, n, bias, extra):
+    base=baseline_next_settlement_forecast(price,sigma,lead,n,bias,extra)
+    if base is None or n!=5: return base
+    out=dict(base); risk=predictive_exhaustion(bias,extra,sigma); out.update(risk)
+    out.update(baseline_direction=base['direction'],baseline_p_up=base['p_up'],baseline_closing=base['closing'])
+    # Only discount continuation of the trend under assessment; never force the opposite direction.
+    factor={'High exhaustion risk':.25,'Elevated exhaustion risk':.55,'Early warning':.85}.get(risk['exhaustion_status'],1.)
+    ret=math.log(base['closing']/base['opening'])
+    if ret*risk['exhaustion_direction']<=0: factor=1.
+    out['exhaustion_multiplier']=factor
+    if factor<1:
+        ret*=factor; effect=ret/(max(sigma,.0001)*math.sqrt(n))
+        out['closing']=base['opening']*math.exp(ret); out['delta']=out['closing']-out['opening']
+        width=max(sigma,.0001)*math.sqrt(n+lead/60)
+        out['close_low']=out['closing']*math.exp(-width); out['close_high']=out['closing']*math.exp(width)
+        out['p_up']=.5*(1+math.erf(effect/math.sqrt(2))); out['score']=base['score']*factor
+        threshold=.025 if sigma<.001 else .04
+        out['direction']='UP' if effect>=threshold and base['agreement']>=.25 else 'DOWN' if effect<=-threshold and base['agreement']>=.25 else 'NEUTRAL'
+        out['strength']='Mixed / weak' if out['direction']=='NEUTRAL' else 'Low' if factor<=.55 else ('Moderate' if base['strength']=='High' else base['strength'])
+        out['health']='Continuation discounted: '+risk['exhaustion_status']
+    return out
+
 @st.cache_data(ttl=20,show_spinner=False)
 def forecast_chart(df):
     return chart_intelligence(df)
@@ -971,6 +1036,10 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
     st.metric('Next round settlement direction',f['direction'])
     st.caption(f"Signal strength: {f['strength']} • momentum coverage {f['coverage']:.0%} • directional agreement {f['agreement']:.0%}. Heuristic, not calibrated confidence.")
     st.write(f['health'] + (' · proxy research only' if proxy else ''))
+    if n==5:
+        st.caption(f"Exhaustion: {f['exhaustion_status']} | {f['exhaustion_groups']}/{f['exhaustion_coverage']} evidence groups flagged | V4.4: {f['baseline_direction']} → V4.5: {f['direction']}")
+        if f['exhaustion_reasons']: st.caption(f['exhaustion_reasons'])
+        st.caption(f"Continuation multiplier: {f['exhaustion_multiplier']:.2f} (experimental, not a probability).")
     a,b=st.columns(2)
     a.metric('Estimated opening',f"${f['opening']:,.2f}")
     b.metric('Estimated closing',f"${f['closing']:,.2f}",f"${f['delta']:+,.2f} vs open")
@@ -979,7 +1048,7 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
     if proxy: st.warning('Proxy prices may differ from official settlement. Not an official target.')
     checkpoint=forecast_checkpoint(lead)
     if checkpoint is not None:
-        trials=st.session_state.setdefault('next44_trials',{})
+        trials=st.session_state.setdefault('next45_trials',{})
         key=f'{n}:{int(start.timestamp())}:{checkpoint}'
         trials.setdefault(key,dict(f,checkpoint=checkpoint,market_minutes=n,start=start.isoformat(),end=start.timestamp()+60*n,lead=lead,source=source,proxy=proxy,trend=bias['side'],reference=tick[1],outcome='Unresolved',actual_open=None,actual_close=None))
 
@@ -989,8 +1058,8 @@ def forecast_checkpoint(lead):
     return None
 
 def next_trials_panel(now):
-    st.markdown('### Next-round settlement forecast trials (V4.4)')
-    trials=st.session_state.get('next44_trials',{})
+    st.markdown('### Next-round settlement forecast trials (V4.5)')
+    trials=st.session_state.get('next45_trials',{})
     for key,r in list(trials.items())[-30:]:
         if now<r['end']: continue
         with st.expander(f"{r['market_minutes']}m | {r['start']} | {r['checkpoint']}s | {r['direction']}"):
@@ -1008,6 +1077,14 @@ def next_trials_panel(now):
             if rr:
                 brier=sum((r['p_up']-int(r['outcome']=='UP'))**2 for r in rr)/len(rr)
                 st.caption(f"{label}: {sum(r['direction']==r['outcome'] for r in dd)}/{len(dd)} directional correct; {len(rr)-len(dd)} neutral; Brier {brier:.3f} (0.25 = constant 50% baseline).")
+                if n==5:
+                    paired=[r for r in rr if 'baseline_direction' in r]
+                    if paired:
+                        bd=[r for r in paired if r['baseline_direction']!='NEUTRAL']; nd=[r for r in paired if r['direction']!='NEUTRAL']
+                        both=[r for r in paired if r['direction']!='NEUTRAL' and r['baseline_direction']!='NEUTRAL']
+                        bb=sum((r['baseline_p_up']-int(r['outcome']=='UP'))**2 for r in paired)/len(paired)
+                        nb=sum((r['p_up']-int(r['outcome']=='UP'))**2 for r in paired)/len(paired)
+                        st.caption(f"Paired V4.4 vs V4.5 ({len(paired)}): {sum(r['baseline_direction']==r['outcome'] for r in bd)}/{len(bd)} vs {sum(r['direction']==r['outcome'] for r in nd)}/{len(nd)} directional correct; Brier {bb:.3f} vs {nb:.3f}; both directional: {len(both)}.")
             for k in ('open','close'):
                 matched=[r for r in rows if r['actual_'+k] is not None]
                 if matched:
@@ -1015,7 +1092,7 @@ def next_trials_panel(now):
                     mae=sum(abs(r[pred]-r['actual_'+k]) for r in matched)/len(matched)
                     base=sum(abs(r['reference']-r['actual_'+k]) for r in matched)/len(matched)
                     st.caption(f'{label} {k} MAE ${mae:.2f} vs unchanged-price baseline ${base:.2f} ({len(matched)} rounds)')
-    if trials: st.download_button('Export next-round forecast CSV',pd.DataFrame(list(trials.values())).to_csv(index=False),'next_settlement_v44.csv','text/csv')
+    if trials: st.download_button('Export next-round forecast CSV',pd.DataFrame(list(trials.values())).to_csv(index=False),'next_settlement_v45.csv','text/csv')
     st.caption('First available forecast in each 5-second window ending at 30, 15, 10 and 5 seconds remaining, while dashboard is active. Missed windows are not backfilled. Checkpoints within a round are correlated. Enter verified outcomes manually. Session storage only; export before closing.')
 
 
@@ -1120,8 +1197,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V4.4',page_icon='📈')
-    st.title('BTC Hybrid V4.4'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V4.5',page_icon='📈')
+    st.title('BTC Hybrid V4.5'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly predictor · legacy research only')
