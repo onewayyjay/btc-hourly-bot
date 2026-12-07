@@ -1687,7 +1687,7 @@ def price_features58(row,n,now,settle=None):
     depth=(b.get('depth',0)-d.get('depth',0))/2 if streaming else 0.
     flow=(b.get('flow',0)-d.get('flow',0))/2 if streaming else 0.
     rem=market['end']-now; s=float(settle['p']) if settle else p
-    return dict(observed=[(float(x[0]),float(x[2]),float(x[3])) for x in recent],micro=micro,mid_speed=mid_speed,depth=depth,flow=flow,streaming=streaming,p=p,down=float(recent[-1][3]),velocity=velocity,slow=slow,vol=vol,pressure=pressure,settle=s,verified=settle is not None,remaining=rem,stamp=float(times[-1]),feature=[p,velocity*30,slow*60,vol*math.sqrt(30),pressure,s,rem/(60*n)])
+    return dict(micro=micro,mid_speed=mid_speed,depth=depth,flow=flow,streaming=streaming,p=p,down=float(recent[-1][3]),velocity=velocity,slow=slow,vol=vol,pressure=pressure,settle=s,verified=settle is not None,remaining=rem,stamp=float(times[-1]),feature=[p,velocity*30,slow*60,vol*math.sqrt(30),pressure,s,rem/(60*n)])
 
 def price_prediction58(f,h,records,n):
     # Separate point and path-extrema estimates; no entry bands, fees or cash-out targets.
@@ -1784,49 +1784,59 @@ def trend_cards60(batch,now,invalid=False):
     st.caption('Minimum modeled duration 7s; endpoint separation does not establish continuous movement or a 7s price hold. Ordered endpoint scenarios, not trained turning-point times. Countdown bins are coarse; midpoint levels exclude spreads and fees. Paper observation only.')
 
 
-def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fresh quotes.', origin_label='Published', batch=None, live_now=None, invalid=False):
-    from html import escape
-    clock=live_now if live_now is not None else now
-    legs=trend_legs60(batch)
-    if invalid or (batch and clock>=max((v['due'] for v in forecasts),default=clock)): legs=[]
-    end=(batch or {}).get('end', (int(clock)//(60*n)+1)*60*n)
-    remaining=max(0,int(end-clock))
-    def countdown(v): return f'{v//60}:{v%60:02d}'
-    def render(r):
-        side=r['side'] if r else 'Scanning'; color=('#16a34a' if side=='UP' else '#dc2626') if r else '#888'
-        duration=f"{r['finish']-r['start']:.0f}s" if r else '—'
-        w,h=340,175; left,right,top,bottom=36,325,12,139
-        past=(f or {}).get('observed',[]) if not (batch or {}).get('pre') else []
-        past=[x for x in past if now-60<=x[0]<=now]
-        valid=sorted(forecasts,key=lambda x:x['due']) if r else []
-        horizon=max([15]+[x['due']-now for x in valid]); lookback=max([15]+[now-x[0] for x in past]); split=169
-        def x(t): return split+(right-split)*max(0,t)/horizon if t>=0 else split+(split-left)*t/lookback
-        def y(p): return bottom-(bottom-top)*max(0,min(1,p))
-        parts=[f'<svg viewBox="0 0 {w} {h}" style="width:100%;display:block" role="img" aria-label="Observed and projected contract midpoint percentages">']
-        for pct in (0,25,50,75,100):
-            yy=y(pct/100); parts.append(f'<path d="M{left} {yy}H{right}" stroke="currentColor" opacity=".12"/><text x="{left-4}" y="{yy+4}" text-anchor="end" font-size="10" fill="currentColor">{pct}%</text>')
-        parts.append(f'<path d="M{split} {top}V{bottom}" stroke="currentColor" opacity=".25" stroke-dasharray="3 3"/>')
-        ix=3 if side=='DOWN' else 2
-        observed=[(t-now, v[ix]) for v in past for t in [v[0]]]
-        if f:
-            p=f['down'] if side=='DOWN' else f['p']; observed.append((0,p))
-            future=[(0,p)]+[(v['due']-now,1-v['pred'] if side=='DOWN' else v['pred']) for v in valid]
-            def line(pts,dash=''):
-                coords=' '.join(f'{x(t):.2f},{y(v):.2f}' for t,v in pts)
-                return f'<polyline points="{coords}" fill="none" stroke="{color}" stroke-width="2.5" {dash}/>'
-            if observed: parts.append(line(observed))
-            if valid: parts.append(line(future,'stroke-dasharray="5 4"'))
-            if r:
-                for t,v in [(r['start']-now,r['entry']),(r['finish']-now,r['exit'])]:
-                    parts.append(f'<circle cx="{x(t)}" cy="{y(v)}" r="4" fill="{color}"/><text x="{x(t)}" y="{max(10,y(v)-9)}" font-size="11" text-anchor="middle" fill="currentColor">{v:.1%}</text>')
-        if not r: parts.append(f'<text x="180" y="75" text-anchor="middle" fill="currentColor" font-size="11">{escape(message if not f else "No qualifying fresh trend")}</text>')
-        parts.append('<text x="100" y="160" text-anchor="middle" fill="currentColor" font-size="11">Observed</text><text x="248" y="160" text-anchor="middle" fill="currentColor" font-size="11">Predicted</text></svg>')
-        rows=[('Estimated entry',f"{r['entry']:.1%}" if r else '—'),('Estimated exit',f"{r['exit']:.1%}" if r else '—'),('Entry time remaining',countdown_label592(r['entry_window']) if r else '—'),('Exit time remaining',countdown_label592(r['exit_window']) if r else '—'),('Projected percentage-point change',f"+{100*(r['exit']-r['entry']):.1f} pp" if r else '—'),('Potential relative price change',f"+{(r['exit']/r['entry']-1):.1%}" if r and r['entry']>0 else '—'),('Minimum price change filter','10 percentage points'),('Minimum trend life','7 seconds')]
-        details=''.join(f'<div style="display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-top:1px solid #8883"><span style="opacity:.75">{k}</span><strong style="text-align:right">{v}</strong></div>' for k,v in rows)
-        st.html(f'<div style="border:1px solid #8885;border-radius:16px;padding:16px;font-variant-numeric:tabular-nums"><div style="display:flex;justify-content:space-between;gap:8px"><strong style="font-size:20px">BTC Predictive Scalper</strong><small>Paper research</small></div><div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:16px 0"><div><small>{n}-minute market</small><div style="font-size:23px;font-weight:700">{countdown(remaining)}</div></div><div><small>Predicted trend</small><div style="font-size:23px;font-weight:700;color:{color}">{side}</div></div><div><small>Trend duration</small><div style="font-size:23px;font-weight:700">{duration}</div></div></div>{"".join(parts)}{details}<small>Experimental midpoint forecasts; not executable quotes. Duration is modeled endpoint separation, not a guaranteed hold.</small></div>')
-    for r in legs or [None]: render(r)
-    cross_summary59(batch)
+def safe_chart_observations(history, origin, horizon, side, live_now=None):
+    """Read only complete, finite, in-range quotes; never infer missing DOWN quotes."""
+    ix = 2 if side == 'up' else 3
+    points = {}
+    for v in history if history is not None else ():
+        try:
+            if not isinstance(v, (tuple, list, np.ndarray)) or len(v) <= ix:
+                continue
+            t, value = float(v[0]), float(v[ix])
+            if not math.isfinite(t) or not math.isfinite(value) or not 0 <= value <= 1:
+                continue
+            if 0 <= t-origin <= horizon and (live_now is None or t <= live_now):
+                points[t-origin] = value
+        except (TypeError, ValueError, IndexError, OverflowError):
+            continue
+    return sorted(points.items())
 
+
+def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fresh quotes.', origin_label='Published', batch=None, live_now=None, invalid=False, observed_history=()):
+    # Fixed-size, server-rendered SVG; no browser scripts or additional dependencies.
+    from html import escape
+    w,h=420,220; left,right,top,bottom=43,405,12,190
+    horizon=max([*PRICE_HORIZONS58[n], *[r['h'] for r in forecasts]]); x=lambda t:left+(right-left)*max(0,min(1,t/horizon))
+    y=lambda p:bottom-(bottom-top)*max(0,min(1,p))
+    parts=[f'<svg role="img" aria-label="Independent UP and DOWN midpoint forecasts" viewBox="0 0 {w} {h}" style="width:100%;height:230px;display:block" xmlns="http://www.w3.org/2000/svg">']
+    for pct in (0,20,40,60,80,100):
+        yy=y(pct/100); parts.append(f'<path d="M{left} {yy}H{right}" stroke="currentColor" opacity=".14"/><text x="{left-5}" y="{yy+4}" fill="currentColor" text-anchor="end" font-size="11">{pct}%</text>')
+    parts.append(f'<text x="{left}" y="210" fill="currentColor" font-size="11">{escape(origin_label)}</text>')
+    for t in sorted(set(PRICE_HORIZONS58[n]) | {r['h'] for r in forecasts}):
+        if t<horizon/4: continue
+        label=f'{t//60}m' if t%60==0 else f'{t}s'
+        parts.append(f'<text x="{x(t)}" y="210" fill="currentColor" text-anchor="{"end" if t==horizon else "middle"}" font-size="11">{label}</text>')
+    valid=sorted(forecasts,key=lambda r:r['due'])
+    for side,color in [('up','#16a34a'),('down','#dc2626')]:
+        if f is None: continue
+        pts=[(0,f['p'] if side=='up' else f['down'])]+[(r['due']-now,r['pred'] if side=='up' else 1-r['pred']) for r in valid]
+        coords=' '.join(f'{x(t):.2f},{y(v):.2f}' for t,v in pts)
+        parts.append(f'<polyline points="{coords}" fill="none" stroke="{color}" stroke-width="2.5" stroke-dasharray="5 4"/>')
+        observed = safe_chart_observations(observed_history, now, horizon, side, live_now)
+        if len(observed) > 1:
+            observed_coords = ' '.join(f'{x(t):.2f},{y(v):.2f}' for t,v in observed)
+            parts.append(f'<polyline points="{observed_coords}" fill="none" stroke="{color}" stroke-width="2" opacity=".8"><title>Observed {side.upper()} midpoint</title></polyline>')
+        elif observed:
+            t,v = observed[0]
+            parts.append(f'<circle cx="{x(t):.2f}" cy="{y(v):.2f}" r="2" fill="{color}"><title>Observed {side.upper()} midpoint</title></circle>')
+        for t,v in pts:
+            parts.append(f'<circle cx="{x(t):.2f}" cy="{y(v):.2f}" r="4" fill="{color}"><title>{v:.1%} · {t:.0f}s</title></circle>')
+    if not valid: parts.append(f'<text x="224" y="100" text-anchor="middle" fill="currentColor" font-size="12">{escape(message)}</text>')
+    parts.append('</svg>')
+    trend_cards60(batch,live_now if live_now is not None else now,invalid)
+    cross_summary59(batch)
+    st.html(''.join(parts))
+    st.caption('Locked forecast from publication time. Dashed lines connect estimated endpoints; solid lines show available observed midpoints. Missing samples are skipped. Highs/lows are estimated extrema, not executable quotes.')
 
 # Event-driven publication; spacing is a noise filter, not a round quota.
 PRICE_SPACING582={5:2,15:2,60:2}
@@ -1968,8 +1978,7 @@ def calibrated_prediction601(f,h,records,n,ctx,lead=0,origin='current',learn_sta
         m=f['micro']; v=f['mid_speed']; depth=f.get('depth',0); flow=f.get('flow',0)
         decay=math.exp(-max(0,lead)/8) if origin=='pre' else 1.
         impulse=(.65*m+.35*v)*8*(1-math.exp(-h/8))+.035*(.6*depth+.4*flow)*(1-math.exp(-h/5))
-        agreement=sum(1 if v*impulse>0 else -1 if v*impulse<0 else 0 for v in (m, f['mid_speed'], depth, flow))/4
-        blend=.65*math.exp(-max(0,h-10)/35)*decay*(.5+.5*max(0,agreement))
+        blend=.65*math.exp(-max(0,h-10)/35)*decay
         raw=float(np.clip((1-blend)*raw+blend*(p+float(np.clip(impulse,-.30,.30))),.01,.99))
         method+=' + micro/order flow' 
     k,count=calibration601(records,n,h,origin,f['verified'],stamp,p,raw)
@@ -2057,7 +2066,7 @@ def price_panel58(radar,row,n,now,data):
         changed=f is not None and (abs(f['p']-original['p'])>=.08 or abs(f['velocity']-original['velocity'])*30>=.08 or (original['verified'] and (not f['verified'] or abs(f['settle']-original['settle'])>=.12)))
         status='Expired · historical forecast' if expired else 'Stale data · locked forecast' if f is None else 'Conditions changed · locked forecast' if changed else 'Active · locked forecast'
         st.caption(f"{status} · published {age}s ago · {'settlement reference available' if original['verified'] else 'settlement reference unavailable at publication'}")
-        price_visual581(original,visual,original['stamp'],n,origin_label='Opening (est.)' if batch.get('pre') else 'Published',batch=batch,live_now=now,invalid=changed or f is None)
+        price_visual581(original,visual,original['stamp'],n,origin_label='Opening (est.)' if batch.get('pre') else 'Published',batch=batch,live_now=now,invalid=changed or f is None,observed_history=row[2] if row and row[0].get('slug')==batch.get('slug') else ())
         if pre:
             with st.expander('Pre-opening prediction history',expanded=False):
                 for old in pre:
@@ -2068,7 +2077,7 @@ def price_panel58(radar,row,n,now,data):
             st.dataframe(pd.DataFrame(table),hide_index=True,use_container_width=True,height=218)
     else:
         st.caption('Scanning for a supported trend and sufficient fresh observations.')
-        price_visual581(n=n, now=now, live_now=now)
+        price_visual581(n=n)
     st.caption('DOWN is the complement of modeled UP midpoint. No fixed publication quota. History is session-local; forecasts cover listed horizons, not necessarily the entire remaining round.')
     r=[x for x in done if x['n']==n]
     if r:
@@ -2127,7 +2136,7 @@ def next_price_panel583(radar,row,n,now,start):
         st.caption('Forecast horizons start at next opening. Upcoming quote extrapolation; no verified settlement reference; adaptive endpoint model activates only after validation.')
     else:
         st.caption('Scanning within pre-opening window; waiting for a supported trend and fresh quotes.')
-        price_visual581(n=n,now=now,live_now=now,origin_label='Opening (est.)')
+        price_visual581(n=n,origin_label='Opening (est.)')
         st.caption('No forecast if upcoming quotes are unavailable or insufficient.')
 
 
@@ -2307,8 +2316,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Predictive Scalper · 5m / 15m / 1h',page_icon='📈')
-    st.title('BTC Predictive Scalper · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V6.1.1 · 5m / 15m / 1h',page_icon='📈')
+    st.title('BTC Hybrid V6.0.1 · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     legacy_enabled=st.checkbox('Show legacy hourly research (optional)',value=False)
