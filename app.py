@@ -1636,6 +1636,8 @@ def countdown_status592(window,end,now,invalid=False):
     return 'Window ended'
 
 
+MIN_TREND_MOVE = 0.10  # absolute probability movement: 10 percentage points
+
 def trend_legs60(batch):
     """Ordered material endpoint moves, not cumulative uncertainty extrema."""
     if not batch or not batch.get('visual'): return []
@@ -1661,7 +1663,7 @@ def trend_legs60(batch):
         t,p=points[a]; u,q=points[b]; side='UP' if q>p else 'DOWN'
         entry=p if side=='UP' else 1-p; exit=q if side=='UP' else 1-q
         # Midpoint forecasts are not executable ask/bid estimates.
-        if exit-entry>=.03:
+        if exit-entry >= MIN_TREND_MOVE - 1e-9:
             legs.append(dict(side=side,entry=entry,exit=exit,entry_window=window(a),exit_window=window(b),start=t,finish=u))
     return legs
 
@@ -1670,7 +1672,7 @@ def trend_cards60(batch,now,invalid=False):
     from html import escape
     legs=trend_legs60(batch); cards=[]
     if not legs:
-        st.caption('No supported distinct movement projected · scanning continues.')
+        st.caption('No projected movement of at least 10 percentage points · scanning continues.')
     for i in range(len(legs)):
         r=legs[i]; color='#16a34a' if r['side']=='UP' else '#dc2626'
         status=countdown_status592(r['entry_window'],batch['end'],now,invalid)
@@ -1720,9 +1722,9 @@ def forecast_changed602(old,new,n,now):
     legs=trend_legs60(new)
     if old is None: return bool(legs)
     if new['quote_stamp']<=old.get('quote_stamp',old['created']): return False
-    if now-old['created']<PRICE_SPACING582[n]: return False
     prior=trend_legs60(old)
-    if not legs: return bool(prior)  # withdrawal, not a new trend
+    if not legs: return bool(prior)  # immediately withdraw sub-threshold forecasts
+    if now-old['created']<PRICE_SPACING582[n]: return False
     if not prior or old.get('pre')!=new.get('pre'): return True
     if now>=max(r['due'] for r in old['visual']): return True
     if [r['side'] for r in legs]!=[r['side'] for r in prior]: return True
@@ -1857,15 +1859,15 @@ def price_panel58(radar,row,n,now,data):
             candidate=dict(ctx=ctx,end=end,count=count,created=now,f=dict(f),visual=visual,slug=slug,quote_stamp=f['stamp'])
             if forecast_changed602(batch,candidate,n,now):
                 batch=candidate; rounds[n]=batch; log.append(batch)
-                for r in visual:
+                for r in visual if trend_legs60(batch) else []:
                     pending[(n,end,count,r['h'])]=dict(r,samples=list(r['samples']))
-    st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · no fixed limit")
+    st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · minimum 10 pp · no fixed limit")
     if log:
         with st.expander('Current-round publication history',expanded=False):
             for old in reversed(log):
                 legs=trend_legs60(old)
                 st.caption(f"Update {old['count']} · {max(0,int(end-old['created']))}s remaining at publication · "+(' / '.join(f"{r['side']} {r['entry']:.1%} → {r['exit']:.1%}" for r in legs) or 'Trend withdrawn'))
-    if batch:
+    if batch and trend_legs60(batch):
         visual=batch['visual']; original=batch['f']; age=max(0,int(now-batch['created']))
         expired=now>=max(r['due'] for r in visual)
         changed=f is not None and (abs(f['p']-original['p'])>=.08 or abs(f['velocity']-original['velocity'])*30>=.08 or (original['verified'] and (not f['verified'] or abs(f['settle']-original['settle'])>=.12)))
@@ -1925,11 +1927,11 @@ def next_price_panel583(radar,row,n,now,start):
                 if forecast_changed602(batch,candidate,n,now):
                     batch=candidate; history.append(batch)
                     trials=st.session_state.setdefault('price59_pre_trials',{})
-                    for r in visual:
+                    for r in visual if trend_legs60(batch) else []:
                         baseline=price_prediction58(baseline_anchor,r['h'],[],n)
                         trials[(n,end,count,r['h'])]=dict(r,n=n,slug=row[0]['slug'],begin=begin,last=begin,samples=[],gap=False,baseline_pred=baseline[0],baseline_low=max(.01,baseline[1]-pad),baseline_high=min(.99,baseline[2]+pad))
-    st.caption(f"Opens {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')} · continuous pre-opening scan · {len(history)} updates · no fixed limit")
-    if batch:
+    st.caption(f"Opens {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')} · continuous pre-opening scan · {len(history)} updates · minimum 10 pp · no fixed limit")
+    if batch and trend_legs60(batch):
         st.caption(f"Locked forecast · published {begin-batch['created']:.0f}s before opening · projected opening UP {batch['f']['p']:.1%}")
         price_visual581(batch['f'],batch['visual'],begin,n,origin_label='Opening (est.)',batch=batch,live_now=now)
         if len(history)>1:
