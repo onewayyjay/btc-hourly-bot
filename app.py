@@ -641,7 +641,9 @@ def opening_target(start,n):
 class OpeningFeed:
     def __init__(self):
         self.lock=threading.Lock(); self.values={}; self.errors={}; self.hour_tick=None
-        for n in (15,60): threading.Thread(target=self.run,args=(n,),daemon=True).start()
+        for n in (15,60):
+            threading.Thread(target=self.run,args=(n,),daemon=True).start()
+            threading.Thread(target=self.run_upcoming,args=(n,),daemon=True).start()
     def run(self,n):
         while True:
             start=pd.Timestamp.now(tz='UTC').floor(f'{n}min'); key=(n,int(start.timestamp()))
@@ -679,10 +681,12 @@ def opening_forecast(price,sigma,seconds):
 
 class RadarFeed:
     def __init__(self,feed):
-        self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}; self.btc_history=deque(maxlen=3900); self.trend_results={}; self.trend_states={n:SustainedTrend() for n in TREND_WINDOWS}; self.bg=background_v35()
+        self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}; self.btc_history=deque(maxlen=3900); self.trend_results={}; self.upcoming={}; self.upcoming_errors={}; self.trend_states={n:SustainedTrend() for n in TREND_WINDOWS}; self.bg=background_v35()
         for n,state in self.trend_states.items(): state.confirm=TREND_WINDOWS[n][-1]
         threading.Thread(target=self.sample_btc,daemon=True).start()
-        for n in (15,60): threading.Thread(target=self.run,args=(n,),daemon=True).start()
+        for n in (15,60):
+            threading.Thread(target=self.run,args=(n,),daemon=True).start()
+            threading.Thread(target=self.run_upcoming,args=(n,),daemon=True).start()
     def sample_btc(self):
         while True:
             try:
@@ -732,11 +736,34 @@ class RadarFeed:
                     with self.lock: self.rows.pop(n,None); self.errors[n]=str(e)[:180]
                     retry=min(retry+1,5)
                 time.sleep(2 if not retry else min(15,2**retry))
+    def run_upcoming(self,n):
+        market=None; hist=deque(maxlen=900)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            while True:
+                try:
+                    start=pd.Timestamp.now(tz='UTC').floor(f'{n}min')+pd.Timedelta(minutes=n)
+                    end=(start+pd.Timedelta(minutes=n)).timestamp()
+                    if market is None or market['end']!=end:
+                        market=None; hist.clear()
+                        with self.lock: self.upcoming.pop(n,None)
+                        market=discover_market(start,n)
+                    books=dict(zip(('up','down'),pool.map(read_book,[market['tokens']['up'],market['tokens']['down']])))
+                    t=time.time()
+                    if t>=start.timestamp(): raise ValueError('Upcoming round has opened')
+                    hist.append((t,None,*[(books[k]['bid']+books[k]['ask'])/2 for k in ('up','down')]))
+                    with self.lock:
+                        self.upcoming[n]=(market,books,list(hist)); self.upcoming_errors.pop(n,None)
+                except Exception as e:
+                    with self.lock:
+                        self.upcoming.pop(n,None); self.upcoming_errors[n]=str(e)[:180]
+                time.sleep(3 if n in self.upcoming else 10)
+    def get_upcoming(self):
+        with self.lock: return self.upcoming.copy(),self.upcoming_errors.copy()
     def get(self):
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed_v51(): return RadarFeed(live_v44())
+def radar_feed_v55(): return RadarFeed(live_v44())
 
 def trend_stage(hist,n,bias):
     if not bias or bias['side']=='NEUTRAL' or not hist: return None
@@ -981,20 +1008,79 @@ def scalp_analytics(positions):
         st.line_chart(pd.DataFrame({'Realized cumulative P/L ($)':a['equity']}))
     if positions:
         st.download_button('Export analytics summary CSV',pd.DataFrame(table).to_csv(index=False),'scalp_summary_v54.csv','text/csv')
-    st.caption('Entry spread estimate is diagnostic only; do not subtract it again from ask-to-bid P/L. Observed peak/trough bids only cover fresh, sufficiently sized quotes while dashboard is active; they are not guaranteed fills. No automatic orders or exit alerts.')
+    st.caption('Entry spread estimate is diagnostic only; do not subtract it again from ask-to-bid P/L. Observed peak/trough bids only cover fresh, sufficiently sized quotes while dashboard is active; they are not guaranteed fills. No automatic orders; exit review notices are experimental.')
+
+
+def scalp_projection(hist,book,n,side,bias,now,end,shares,fee,low,high,pre=False):
+    if not hist or not bias or side not in ('up','down') or not 0<=now-book['ts']<=15 or end<=now: return None
+    j=2 if side=='up' else 3
+    t=hist[-1][0]
+    if not 0<=now-t<=15: return None
+    w=30 if n==15 else 60
+    recent=[x for x in hist if 0<=t-x[0]<=w*2]
+    if len(recent)<5 or any(b[0]-a[0]>12 for a,b in zip(recent,recent[1:])): return None
+    prior=next((x for x in reversed(recent) if w<=t-x[0]<=w+10),None)
+    if prior is None: return None
+    mid=(book['bid']+book['ask'])/2; spread=book['ask']-book['bid']
+    change=hist[-1][j]-prior[j]; sign=1 if side=='up' else -1
+    aligned=bias.get('side')==side.upper() and not bias.get('pending')
+    fast=sign*float(bias.get('fast') or 0)
+    if pre: horizons=(30,60,180,300) if n==15 else (60,180,300,600)
+    else: horizons=(30,60,180,300) if n==15 else (60,180,300,600)
+    projections=[]
+    for h in horizons:
+        if h>=end-now: continue
+        # Heuristic extrapolation, damped and capped; not a trained probability.
+        projected_mid=float(np.clip(mid+np.clip(change*.45*math.sqrt(h/w),-.12,.12),.01,.99))
+        bid=float(np.clip(projected_mid-spread/2,0,1))
+        width=min(.25,max(spread,.02,float(np.std([x[j] for x in recent]))*math.sqrt(h/w)))
+        projections.append(dict(seconds=h,bid=bid,lower=max(0,bid-width),upper=min(1,bid+width)))
+    if not projections: return None
+    best=projections[min(2,len(projections)-1)]; net=best['bid']-book['ask']-fee
+    cap=best['bid']-fee-.02 # illustrative 2 percentage-point net cushion
+    entry_low=max(low/100,book['bid']); entry_high=min(high/100,cap)
+    enough=book['az']>=shares and book['bs']>=shares
+    status='Observe / no confirmed setup'
+    if not enough or spread>.04: status='Wait — thin liquidity / wide spread'
+    elif not aligned: status='Wait — underlying trend not aligned'
+    elif change<=-.015 or fast < -1: status='Weakening / pullback — reassess'
+    elif change>=.015 and fast>1 and net>=.02 and entry_low<=book['ask']<=entry_high: status='Paper entry candidate'
+    elif change>=.015 and book['ask']>entry_high: status='Wait — price above experimental entry ceiling'
+    elif aligned and fast>=0 and abs(change)<.015: status='Trend maintained / awaiting contract acceleration'
+    return dict(status=status,change=change,projections=projections,entry_low=entry_low,entry_high=entry_high,net=net,aligned=aligned)
+
+
+def scalp_radar_display(row,n,bias,now,shares,fee,low,high,pre=False):
+    if not row: return
+    market,books,hist=row
+    st.markdown('**Pre-round contract radar**' if pre else '**Live entry / exit intelligence**')
+    st.caption('Experimental quote-based projections from observed midpoint movement; not calibrated probabilities. No automatic orders.')
+    for side,b in books.items():
+        if not 0<=now-b['ts']<=15: continue
+        st.write(f"{side.upper()} · bid {b['bid']:.1%} / ask {b['ask']:.1%}")
+        f=scalp_projection(hist,b,n,side,bias,now,market['end'],shares,fee,low,high,pre)
+        if not f:
+            st.caption('Awaiting sufficient fresh quote history / trend data.'); continue
+        st.write(f['status'])
+        if f['entry_low']<=f['entry_high']:
+            st.caption(f"Experimental entry observation range: {f['entry_low']:.1%}–{f['entry_high']:.1%}")
+        else: st.caption('No entry range after estimated costs and observation limits.')
+        st.caption('Projected exit bids (from now, not from opening):')
+        st.dataframe(pd.DataFrame([{'Horizon':f"{v['seconds']} sec",'Projected bid':f"{v['bid']:.1%}",'Illustrative range':f"{v['lower']:.1%}–{v['upper']:.1%}"} for v in f['projections']]),hide_index=True,use_container_width=True)
+        st.caption(f"Observed midpoint move: {f['change']*100:+.1f} percentage points · estimated net change at selected horizon: {f['net']*100:+.1f} points after assumed fee.")
 
 
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
-    radar=radar_feed_v51()
+    radar=radar_feed_v55()
     if 'radar_positions54' not in st.session_state: st.session_state.radar_positions54=[]
     shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
     fee=st.number_input('Assumed total round-trip fee per share ($)',min_value=0.,max_value=1.,value=.02,step=.01,format='%.3f')
-    low,high=st.slider('Low-price observation band (cents)',1,99,(20,50))
+    low,high=st.slider('Low-price observation band (%)',1,99,(20,50))
     @st.fragment(run_every='2s')
     def show():
-        rows,errors=radar.get(); now=time.time(); positions=st.session_state.radar_positions54
+        rows,errors=radar.get(); upcoming,upcoming_errors=radar.get_upcoming(); now=time.time(); positions=st.session_state.radar_positions54
         forecast_data,_=radar.bg.get('candles',90)
         forecast_extra=radar.feed.extras()
         if forecast_data is not None: forecast_extra.update(forecast_chart(forecast_data[0]))
@@ -1013,20 +1099,25 @@ def radar_panel():
                 if bias['pending']: st.caption(f"Pending {bias['pending']} • {bias['progress']:.0f}/{bias.get('wait',bias['confirm']*(2 if bias['pending']=='NEUTRAL' else 1))}s confirmation")
             else: st.caption('Sustained trend: warming up, missing history or stale BTC data')
             next_settlement_panel(radar,n,now,bias,start,forecast_extra,forecast_data)
+            upcoming_row=upcoming.get(n)
+            if upcoming_row and abs(upcoming_row[0]['end']-(start+pd.Timedelta(minutes=n)).timestamp())<2 and now<start.timestamp():
+                scalp_radar_display(upcoming_row,n,bias,now,shares,fee,low,high,True)
+            else: st.caption('Pre-round contract radar: '+upcoming_errors.get(n,'Upcoming quotes not available yet'))
             settlement_panel(radar,n,now,bias)
             row=rows.get(n)
             if not row: st.caption("Current contract: "+errors.get(n,'Discovering market / warming up')); continue
             m,books,hist=row
             if now>=m['end'] or any(not 0<=now-b['ts']<=15 for b in books.values()): st.warning('Expired or stale quotes'); continue
             st.caption(f"{m['slug']} • {int(m['end']-now)} seconds remaining")
+            scalp_radar_display(row,n,bias,now,shares,fee,low,high)
             trend=trend_stage(hist,n,bias)
             if trend:
                 side,stage,fast,slow,change=trend
-                st.write(f'{side.upper()} bias | {stage} | BTC short move {fast:+.1f} bps | contract midpoint move {change*100:+.1f}¢')
+                st.write(f'{side.upper()} bias | {stage} | BTC short move {fast:+.1f} bps | contract midpoint move {change*100:+.1f} pp')
                 if low<=books[side]['ask']*100<=high and stage=='Contract momentum aligned': st.info('Low-price observation band + directional confirmation (experimental).')
             else: st.caption('Collecting uninterrupted trend history')
             for s,b in books.items():
-                st.write(f"{s.upper()} bid {b['bid']*100:.1f}¢ | ask {b['ask']*100:.1f}¢ | spread {(b['ask']-b['bid'])*100:.1f}¢ | top size {b['az']:.1f} shares")
+                st.write(f"{s.upper()} bid {b['bid']*100:.1f}% | ask {b['ask']*100:.1f}% | spread {(b['ask']-b['bid'])*100:.1f} pp | top size {b['az']:.1f} shares")
                 if st.button(f'Paper buy {s.upper()}',key=f'buy-{n}-{s}',disabled=b['az']<shares or m['end']-now<10):
                     positions.append(dict(slug=m['slug'],n=n,side=s,entry=b['ask'],shares=shares,fee=fee,end=m['end'],status='Open',time=now,entry_bid=b['bid'],entry_spread=b['ask']-b['bid'],peak_bid=b['bid'] if b['bs']>=shares else None,trough_bid=b['bid'] if b['bs']>=shares else None))
             if len(hist)>1:
@@ -1051,7 +1142,7 @@ def radar_panel():
             if p['status']=='Open' and row and row[0]['slug']==p['slug']:
                 b=row[1][p['side']]
                 if 0<=now-b['ts']<=15: quote=b
-            label=f"{p['n']}m {p['side'].upper()} | {p['shares']:g} shares @ {p['entry']*100:.1f}¢ | {p['status']}"
+            label=f"{p['n']}m {p['side'].upper()} | {p['shares']:g} shares @ {p['entry']*100:.1f}% | {p['status']}"
             st.write(label)
             if quote:
                 if quote['bs']>=p['shares']:
@@ -1060,7 +1151,14 @@ def radar_panel():
                     p['trough_bid']=bid if trough is None else min(trough,bid)
                     p['observed_best_net']=(p['peak_bid']-p['entry']-p['fee'])*p['shares']
                     p['observed_worst_net']=(p['trough_bid']-p['entry']-p['fee'])*p['shares']
-                    st.caption(f"Observed executable-size bid range: {p['trough_bid']*100:.1f}–{p['peak_bid']*100:.1f}¢ | best/worst paper P/L ${p['observed_best_net']:+.2f} / ${p['observed_worst_net']:+.2f}")
+                    st.caption(f"Observed executable-size bid range: {p['trough_bid']*100:.1f}–{p['peak_bid']*100:.1f}% | best/worst paper P/L ${p['observed_best_net']:+.2f} / ${p['observed_worst_net']:+.2f}")
+                position_bias=radar.next_bias(p['n'],now)
+                projection=scalp_projection(row[2],quote,p['n'],p['side'],position_bias,now,p['end'],p['shares'],p['fee'],low,high)
+                if quote['bs']>=p['shares']:
+                    gain=quote['bid']-p['entry']-p['fee']
+                    if p['end']-now<=30: st.warning('Paper exit review — expiry approaching')
+                    elif projection and (not projection['aligned'] or projection['change']<-.015): st.warning('Paper exit review — trend / quote weakening')
+                    elif gain>=.08: st.info('Paper profit-taking review — observed net gain at least 8 percentage points')
                 pnl=(quote['bid']-p['entry']-p['fee'])*p['shares']; st.caption(f'Bid-marked net P/L ${pnl:+.2f} (assumed fees)')
                 if st.button('Paper exit',key=f'exit-{i}',disabled=quote['bs']<p['shares']): p.update(status='Closed',exit=quote['bid'],pnl=pnl,exit_time=now,exit_kind='Manual paper exit')
             elif p['status']=='Expired – unresolved':
@@ -1076,8 +1174,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V5.4 · 15m / 1h',page_icon='📈')
-    st.title('BTC Hybrid V5.4 · 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V5.5 · 15m / 1h',page_icon='📈')
+    st.title('BTC Hybrid V5.5 · 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly predictor · legacy research only')
