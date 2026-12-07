@@ -699,7 +699,6 @@ class OpeningFeed:
         self.lock=threading.Lock(); self.values={}; self.errors={}; self.hour_tick=None
         for n in (5,15,60):
             threading.Thread(target=self.run,args=(n,),daemon=True).start()
-            threading.Thread(target=self.run_upcoming,args=(n,),daemon=True).start()
     def run(self,n):
         while True:
             start=pd.Timestamp.now(tz='UTC').floor(f'{n}min'); key=(n,int(start.timestamp()))
