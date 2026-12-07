@@ -738,12 +738,14 @@ class StreamingBooks:
     """Public market channel; isolated per contract pair, REST fallback outside class."""
     def __init__(self,tokens):
         self.tokens=set(map(str,tokens)); self.lock=threading.Lock(); self.books={}; self.flow={}; self.stop=threading.Event(); self.ws=None
+        self.last_error=""; self.connected=False; self.messages=0; self.last_message=0.; self.reconnects=0
         self.thread=threading.Thread(target=self.run,daemon=True); self.thread.start()
     def close(self):
         self.stop.set()
         if self.ws: self.ws.close()
     def message(self,ws,raw):
         if raw in ('PING','PONG'): return
+        with self.lock: self.messages+=1; self.last_message=time.time()
         try: events=json.loads(raw)
         except (ValueError,TypeError): return
         for e in (events if isinstance(events,list) else [events]):
@@ -776,6 +778,7 @@ class StreamingBooks:
         while not self.stop.is_set():
             with self.lock: self.books.clear(); self.flow.clear()
             def opened(ws):
+                with self.lock: self.connected=True; self.last_error=''
                 ws.send(json.dumps({'assets_ids':sorted(self.tokens),'type':'market','initial_dump':True}))
                 def heartbeat():
                     while not self.stop.wait(9):
@@ -783,12 +786,18 @@ class StreamingBooks:
                         try: ws.send('PING')
                         except Exception: break
                 threading.Thread(target=heartbeat,daemon=True).start()
-            self.ws=websocket.WebSocketApp('wss://ws-subscriptions-clob.polymarket.com/ws/market',on_open=opened,on_message=self.message)
+            def error(ws, exc):
+                with self.lock: self.last_error=str(exc)[:180]
+            self.ws=websocket.WebSocketApp('wss://ws-subscriptions-clob.polymarket.com/ws/market',on_open=opened,on_message=self.message,on_error=error)
             try:
                 if not self.stop.is_set(): self.ws.run_forever(ping_interval=20,ping_timeout=10)
-            except Exception: pass
-            with self.lock: self.books.clear(); self.flow.clear()
+            except Exception as exc: error(self.ws,exc)
+            with self.lock: self.connected=False; self.reconnects+=1; self.books.clear(); self.flow.clear()
             self.stop.wait(1)
+    def diagnostics(self):
+        with self.lock:
+            now=time.time()
+            return dict(connected=self.connected,messages=self.messages,reconnects=self.reconnects,error=self.last_error,age=round(now-self.last_message,1) if self.last_message else None,books=len(self.books),book_ages=[round(now-v[2],1) for v in self.books.values()])
     def get(self,tokens):
         now=time.time(); out={}
         with self.lock:
@@ -808,6 +817,7 @@ class StreamingBooks:
 class RadarFeed:
     def __init__(self,feed):
         self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}; self.btc_history=deque(maxlen=3900); self.offsets57={5:deque(maxlen=120),15:deque(maxlen=120),60:deque(maxlen=120)}; self.trend_results={}; self.trend_episodes59={n:deque(maxlen=300) for n in TREND_WINDOWS}; self.trend_previous59={}; self.upcoming={}; self.upcoming_errors={}; self.trend_states={n:(AdaptiveFive() if n==5 else SustainedTrend()) for n in TREND_WINDOWS}; self.bg=background_v35()
+        self.stream_diagnostics={}
         for n,state in self.trend_states.items(): state.confirm=TREND_WINDOWS[n][-1]
         threading.Thread(target=self.sample_btc,daemon=True).start()
         for n in (5,15,60):
@@ -875,6 +885,7 @@ class RadarFeed:
                         with self.lock: self.rows.pop(n,None)
                         market=discover_market(start,n)
                         stream=StreamingBooks(market['tokens'].values())
+                        with self.lock: self.stream_diagnostics[(n,'current')]=stream
                     books=stream.get(market['tokens']) if stream else None
                     if books is None:
                         if fallback is None or time.time()-rest_at>=2:
@@ -907,6 +918,7 @@ class RadarFeed:
                         with self.lock: self.upcoming.pop(n,None)
                         market=discover_market(start,n)
                         stream=StreamingBooks(market['tokens'].values())
+                        with self.lock: self.stream_diagnostics[(n,'next')]=stream
                     books=stream.get(market['tokens']) if stream else None
                     if books is None:
                         if fallback is None or time.time()-rest_at>=2:
@@ -2158,6 +2170,39 @@ def score_pre59(rows,now):
         if now>r['due']+8: trials.pop(key,None)
     if len(done)>6000: del done[:-6000]
 
+def live_diagnostics611(radar,n,now,row,upcoming,errors,upcoming_errors):
+    with st.expander('Live intelligence verification',expanded=False):
+        for label,key,r,err in [('Current','current',row,errors),('Next round','next',upcoming,upcoming_errors)]:
+            with radar.lock: stream=radar.stream_diagnostics.get((n,key))
+            d=stream.diagnostics() if stream else None
+            st.markdown('**'+label+' feed**')
+            if d:
+                st.caption(f"Socket {'connected' if d['connected'] else 'disconnected'} · {d['messages']} messages · {d['reconnects']} reconnects · last message {d['age']}s ago · {d['books']}/2 books · book ages {d['book_ages']}s")
+                if d['error']: st.warning(d['error'])
+            else: st.caption('Socket not initialized')
+            if r:
+                st.caption('Quote source: '+', '.join(f"{side}: {b.get('source','REST')} ({now-b['ts']:.1f}s old)" for side,b in r[1].items()))
+                f=price_features58(r,n,now)
+                st.caption('Forecast features: '+('ready' if f else 'waiting for fresh contiguous history / acceptable spreads'))
+                st.caption('Micro-trend: '+('available' if f and f.get('micro') is not None and f.get('mid_speed') is not None else 'not ready'))
+                st.caption('Recent trade events (5s): '+', '.join(f"{side}: {b.get('trade_n',0)}" for side,b in r[1].items()))
+            else: st.caption(err.get(n,'No usable quotes'))
+        ctx=cross_context59(radar,n,now)
+        st.caption('Shared BTC trend context: '+('available' if ctx else 'unconfirmed'))
+        current=st.session_state.get('price58',{}); pre=st.session_state.get('price59_pre_done',[])
+        for label,records in [('Current',current.get('done',[])),('Next round',pre)]:
+            rr=[r for r in records if r.get('n')==n and r.get('actual') is not None]
+            counts={}
+            for r in rr: counts.setdefault((r.get('h'),r.get('verified')),set()).add(r.get('slug'))
+            best=max((len(v) for v in counts.values()),default=0)
+            st.caption(f'{label} ML: {len(rr)} completed endpoints · largest comparable group {best}/40 distinct rounds (validation still required)')
+        batch=current.get('rounds582',{}).get(n)
+        if batch:
+            methods=sorted(set(r.get('method','') for r in batch.get('visual',[])))
+            st.caption('Last current forecast methods: '+' | '.join(methods))
+        else: st.caption('No current forecast batch yet')
+        st.caption('These are live readiness indicators, not proof of predictive accuracy or profit.')
+
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB WebSocket · 250 ms quote sampling target · REST fallback · experimental micro-trend and order-flow forecasts; no profit guarantee.')
@@ -2189,6 +2234,7 @@ def radar_panel():
                 current_valid=bool(row and abs(row[0]['end']-current_end)<2 and now<row[0]['end'] and all(0<=now-b['ts']<=15 for b in row[1].values()))
                 upcoming_row=upcoming.get(n)
                 upcoming_valid=bool(upcoming_row and abs(upcoming_row[0]['end']-(start+pd.Timedelta(minutes=n)).timestamp())<2 and now<start.timestamp())
+                live_diagnostics611(radar,n,now,row if current_valid else None,upcoming_row if upcoming_valid else None,errors,upcoming_errors)
                 st.markdown('#### Current market · live cash-out')
                 st.caption(f"{max(0,int(current_end-now))//60}:{max(0,int(current_end-now))%60:02d} remaining · trend: {bias['side'] if bias else 'Unavailable'}")
                 compact_cashout(row if current_valid else None,n,bias,now,shares,fee,low,high)
