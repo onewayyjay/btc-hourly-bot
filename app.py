@@ -973,7 +973,7 @@ def predictive_exhaustion(bias, extra, sigma):
     return dict(exhaustion_status=status,exhaustion_score=count/available if available else None,exhaustion_reasons='; '.join(reasons),exhaustion_groups=count,exhaustion_coverage=available,exhaustion_direction=sign)
 
 
-def next_settlement_forecast(price, sigma, lead, n, bias, extra):
+def v45_next_settlement_forecast(price, sigma, lead, n, bias, extra):
     base=baseline_next_settlement_forecast(price,sigma,lead,n,bias,extra)
     if base is None or n!=5: return base
     out=dict(base); risk=predictive_exhaustion(bias,extra,sigma); out.update(risk)
@@ -993,6 +993,74 @@ def next_settlement_forecast(price, sigma, lead, n, bias, extra):
         out['direction']='UP' if effect>=threshold and base['agreement']>=.25 else 'DOWN' if effect<=-threshold and base['agreement']>=.25 else 'NEUTRAL'
         out['strength']='Mixed / weak' if out['direction']=='NEUTRAL' else 'Low' if factor<=.55 else ('Moderate' if base['strength']=='High' else base['strength'])
         out['health']='Continuation discounted: '+risk['exhaustion_status']
+    return out
+
+def historical_projection_data(df):
+    """Nonoverlapping completed five-minute returns; causal context at each opening."""
+    c=pd.to_numeric(df.close,errors='coerce'); log=np.log(c.where(c>0))
+    r=log.diff(); vol=r.rolling(15).std(); trend=(log-log.shift(5))/(vol*np.sqrt(5))
+    future=log.shift(-5)-log
+    sample=pd.DataFrame({'move':future,'vol':vol,'trend':trend}).replace([np.inf,-np.inf],np.nan).dropna()
+    # Sample at five-minute boundaries, avoiding overlapping outcome windows.
+    sample=sample[sample.index.minute%5==4]
+    return sample.tail(100)
+
+@st.cache_data(ttl=30,show_spinner=False)
+def projection_history(df):
+    return historical_projection_data(df)
+
+def closing_error_correction(trials, now, proxy, source):
+    # One resolved 10-second checkpoint per round, never use future outcomes.
+    rows={}
+    for r in trials.values():
+        if r.get('market_minutes')!=5 or r.get('checkpoint')!=10 or r.get('proxy')!=proxy or r.get('source')!=source or r.get('end',float('inf'))>=now: continue
+        if not r.get('actual_close') or not r.get('actual_open') or r.get('raw_delta') is None: continue
+        actual=math.log(r['actual_close']/r['actual_open']); predicted=r.get('raw_log_move')
+        if predicted is not None and math.isfinite(actual-predicted): rows[r['start']]=(r['end'],actual-predicted)
+    errors=[e for _,e in sorted(rows.values())][-60:]
+    if len(errors)<20: return 0.,len(errors)
+    return float(np.median(errors))*len(errors)/(len(errors)+40),len(errors)
+
+def next_settlement_forecast(price,sigma,lead,n,bias,extra,history=None,correction=0.,correction_n=0):
+    base=v45_next_settlement_forecast(price,sigma,lead,n,bias,extra)
+    if base is None or n!=5: return base
+    out=dict(base); opening=base['opening']; old=math.log(base['closing']/opening)
+    # Volatility adaptation and a conservative empirical prior. Small samples receive little weight.
+    sigma=max(float(sigma),.0001); width=sigma*math.sqrt(5)
+    hist=history if history is not None else pd.DataFrame()
+    count=len(hist); chosen=hist
+    primary=float(bias.get('primary') or 0)/10000
+    if count:
+        regime=primary/(sigma*math.sqrt(2.25))
+        chosen=hist[(abs(hist.trend-regime)<=1.0)&(hist.vol>=sigma*.5)&(hist.vol<=sigma*2)]
+    k=len(chosen); empirical=0.; hist_width=width
+    if k>=5:
+        scaled=np.asarray(chosen.move/np.maximum(chosen.vol,.0001)*sigma,dtype=float)
+        empirical=float(np.median(scaled)); hist_width=max(width*.6,float(np.std(scaled)))
+    weight=min(.40,k/(k+30)) if k>=5 else 0.
+    width=(1-weight)*width+weight*hist_width
+    # VWAP distance if available; otherwise primary displacement is a weak proxy.
+    vwap=extra.get('vwap_60'); displacement=primary
+    if vwap is not None and math.isfinite(vwap) and vwap>0: displacement=math.log(price/vwap)
+    reversion=float(np.clip(-.12*displacement,-.35*width,.35*width))
+    continuation=float(np.clip(old,-.5*width,.5*width)); consolidation=0.; reversal=reversion
+    risk=base.get('exhaustion_status',''); reverse_weight={'High exhaustion risk':.45,'Elevated exhaustion risk':.30,'Early warning':.20}.get(risk,.15)
+    flat_weight=.35; cont_weight=1-flat_weight-reverse_weight
+    raw=(1-weight)*(cont_weight*continuation+reverse_weight*reversal)+weight*float(np.clip(empirical,-width,width))
+    corrected=float(np.clip(raw+np.clip(correction,-.25*width,.25*width),-.65*width,.65*width))
+    # Deterministic seeded Monte Carlo: common random numbers avoid display flicker.
+    rng=np.random.default_rng(4605); draws=2048
+    scenario=rng.choice(3,draws,p=[cont_weight,flat_weight,reverse_weight]); means=np.array([continuation,consolidation,reversal])
+    centers=(1-weight)*means[scenario]+weight*float(np.clip(empirical,-width,width))
+    centers+=corrected-raw
+    returns=centers+width*rng.standard_normal((draws,5)).sum(axis=1)/math.sqrt(5)
+    opening_noise=sigma*math.sqrt(lead/60)*rng.standard_normal(draws)
+    closes=opening*np.exp(returns+opening_noise)
+    closing=opening*math.exp(corrected); p=float(np.mean(returns>=0)); lo,hi=np.quantile(closes,[.1,.9])
+    direction='UP' if p>=.52 else 'DOWN' if p<=.48 else 'NEUTRAL'
+    strength='Moderate' if abs(p-.5)>=.10 and k>=5 else 'Low'
+    if direction=='NEUTRAL': strength='Mixed / weak'
+    out.update(v45_closing=base['closing'],v45_direction=base['direction'],v45_p_up=base['p_up'],closing=closing,delta=closing-opening,close_low=float(lo),close_high=float(hi),p_up=p,direction=direction,strength=strength,health='Experimental scenario mixture; '+risk,history_count=count,similar_count=k,history_weight=weight,scenario_cont=opening*math.exp(continuation),scenario_flat=opening,scenario_rev=opening*math.exp(reversal),raw_delta=opening*math.expm1(raw),raw_log_move=raw,correction_bps=(corrected-raw)*10000,correction_n=correction_n,simulation_count=draws)
     return out
 
 @st.cache_data(ttl=20,show_spinner=False)
@@ -1030,16 +1098,22 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
     if len(r)<15:
         st.caption('Unavailable: fewer than 15 historical returns.'); return
     sigma=max(float(r.tail(30).std()),float(r.tail(120).std()))
-    f=next_settlement_forecast(tick[1],sigma,lead,n,bias,extra)
+    hist=projection_history(df) if n==5 else None
+    correction,correction_n=closing_error_correction(st.session_state.get('next46_trials',{}),now,proxy,source) if n==5 else (0.,0)
+    f=next_settlement_forecast(tick[1],sigma,lead,n,bias,extra,hist,correction,correction_n)
     if f is None:
         st.caption('Unavailable: invalid price, volatility or momentum inputs.'); return
     st.metric('Next round settlement direction',f['direction'])
     st.caption(f"Signal strength: {f['strength']} • momentum coverage {f['coverage']:.0%} • directional agreement {f['agreement']:.0%}. Heuristic, not calibrated confidence.")
     st.write(f['health'] + (' · proxy research only' if proxy else ''))
     if n==5:
-        st.caption(f"Exhaustion: {f['exhaustion_status']} | {f['exhaustion_groups']}/{f['exhaustion_coverage']} evidence groups flagged | V4.4: {f['baseline_direction']} → V4.5: {f['direction']}")
+        st.caption(f"Exhaustion: {f['exhaustion_status']} | {f['exhaustion_groups']}/{f['exhaustion_coverage']} evidence groups flagged | V4.5: {f['v45_direction']} → V4.6: {f['direction']}")
         if f['exhaustion_reasons']: st.caption(f['exhaustion_reasons'])
         st.caption(f"Continuation multiplier: {f['exhaustion_multiplier']:.2f} (experimental, not a probability).")
+    if n==5:
+        st.caption(f"Scenario closes: continuation ${f['scenario_cont']:,.2f} | consolidation ${f['scenario_flat']:,.2f} | reversion ${f['scenario_rev']:,.2f}")
+        st.caption(f"Historical matches {f['similar_count']}/{f['history_count']} | empirical weight {f['history_weight']:.0%} | {f['simulation_count']} simulated paths | error correction {f['correction_bps']:+.2f} bps ({f['correction_n']} resolved rounds; minimum 20)")
+        st.caption(f"V4.5 close ${f['v45_closing']:,.2f} | unchanged-price baseline ${tick[1]:,.2f}")
     a,b=st.columns(2)
     a.metric('Estimated opening',f"${f['opening']:,.2f}")
     b.metric('Estimated closing',f"${f['closing']:,.2f}",f"${f['delta']:+,.2f} vs open")
@@ -1048,7 +1122,7 @@ def next_settlement_panel(radar,n,now,bias,start,extra,data):
     if proxy: st.warning('Proxy prices may differ from official settlement. Not an official target.')
     checkpoint=forecast_checkpoint(lead)
     if checkpoint is not None:
-        trials=st.session_state.setdefault('next45_trials',{})
+        trials=st.session_state.setdefault('next46_trials',{})
         key=f'{n}:{int(start.timestamp())}:{checkpoint}'
         trials.setdefault(key,dict(f,checkpoint=checkpoint,market_minutes=n,start=start.isoformat(),end=start.timestamp()+60*n,lead=lead,source=source,proxy=proxy,trend=bias['side'],reference=tick[1],outcome='Unresolved',actual_open=None,actual_close=None))
 
@@ -1058,8 +1132,8 @@ def forecast_checkpoint(lead):
     return None
 
 def next_trials_panel(now):
-    st.markdown('### Next-round settlement forecast trials (V4.5)')
-    trials=st.session_state.get('next45_trials',{})
+    st.markdown('### Next-round settlement forecast trials (V4.6)')
+    trials=st.session_state.get('next46_trials',{})
     for key,r in list(trials.items())[-30:]:
         if now<r['end']: continue
         with st.expander(f"{r['market_minutes']}m | {r['start']} | {r['checkpoint']}s | {r['direction']}"):
@@ -1078,13 +1152,13 @@ def next_trials_panel(now):
                 brier=sum((r['p_up']-int(r['outcome']=='UP'))**2 for r in rr)/len(rr)
                 st.caption(f"{label}: {sum(r['direction']==r['outcome'] for r in dd)}/{len(dd)} directional correct; {len(rr)-len(dd)} neutral; Brier {brier:.3f} (0.25 = constant 50% baseline).")
                 if n==5:
-                    paired=[r for r in rr if 'baseline_direction' in r]
+                    paired=[r for r in rr if 'v45_direction' in r]
                     if paired:
-                        bd=[r for r in paired if r['baseline_direction']!='NEUTRAL']; nd=[r for r in paired if r['direction']!='NEUTRAL']
-                        both=[r for r in paired if r['direction']!='NEUTRAL' and r['baseline_direction']!='NEUTRAL']
-                        bb=sum((r['baseline_p_up']-int(r['outcome']=='UP'))**2 for r in paired)/len(paired)
+                        bd=[r for r in paired if r['v45_direction']!='NEUTRAL']; nd=[r for r in paired if r['direction']!='NEUTRAL']
+                        both=[r for r in paired if r['direction']!='NEUTRAL' and r['v45_direction']!='NEUTRAL']
+                        bb=sum((r['v45_p_up']-int(r['outcome']=='UP'))**2 for r in paired)/len(paired)
                         nb=sum((r['p_up']-int(r['outcome']=='UP'))**2 for r in paired)/len(paired)
-                        st.caption(f"Paired V4.4 vs V4.5 ({len(paired)}): {sum(r['baseline_direction']==r['outcome'] for r in bd)}/{len(bd)} vs {sum(r['direction']==r['outcome'] for r in nd)}/{len(nd)} directional correct; Brier {bb:.3f} vs {nb:.3f}; both directional: {len(both)}.")
+                        st.caption(f"Paired V4.5 vs V4.6 ({len(paired)}): {sum(r['v45_direction']==r['outcome'] for r in bd)}/{len(bd)} vs {sum(r['direction']==r['outcome'] for r in nd)}/{len(nd)} directional correct; Brier {bb:.3f} vs {nb:.3f}; both directional: {len(both)}.")
             for k in ('open','close'):
                 matched=[r for r in rows if r['actual_'+k] is not None]
                 if matched:
@@ -1092,7 +1166,12 @@ def next_trials_panel(now):
                     mae=sum(abs(r[pred]-r['actual_'+k]) for r in matched)/len(matched)
                     base=sum(abs(r['reference']-r['actual_'+k]) for r in matched)/len(matched)
                     st.caption(f'{label} {k} MAE ${mae:.2f} vs unchanged-price baseline ${base:.2f} ({len(matched)} rounds)')
-    if trials: st.download_button('Export next-round forecast CSV',pd.DataFrame(list(trials.values())).to_csv(index=False),'next_settlement_v45.csv','text/csv')
+                    if k=='close' and n==5:
+                        paired=[r for r in matched if 'v45_closing' in r]
+                        if paired:
+                            old=np.mean([abs(r['v45_closing']-r['actual_close']) for r in paired]); new=np.mean([abs(r['closing']-r['actual_close']) for r in paired]); coverage=np.mean([r['close_low']<=r['actual_close']<=r['close_high'] for r in paired])
+                            st.caption(f'Paired V4.5 vs V4.6 closing MAE ${old:.2f} vs ${new:.2f}; simulated interval coverage {coverage:.0%} ({len(paired)} rounds).')
+    if trials: st.download_button('Export next-round forecast CSV',pd.DataFrame(list(trials.values())).to_csv(index=False),'next_settlement_v46.csv','text/csv')
     st.caption('First available forecast in each 5-second window ending at 30, 15, 10 and 5 seconds remaining, while dashboard is active. Missed windows are not backfilled. Checkpoints within a round are correlated. Enter verified outcomes manually. Session storage only; export before closing.')
 
 
@@ -1197,8 +1276,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V4.5',page_icon='📈')
-    st.title('BTC Hybrid V4.5'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V4.6',page_icon='📈')
+    st.title('BTC Hybrid V4.6'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     st.subheader('Original hourly predictor · legacy research only')
