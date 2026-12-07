@@ -34,7 +34,8 @@ def fetch():
         raise ValueError('Invalid or stale prices')
     return df,price
 
-import json, threading, time, sqlite3, os
+import json, threading, time, sqlite3, os, logging
+SCALPER_LOG = logging.getLogger("btc_scalper")
 from collections import deque
 import websocket
 
@@ -766,6 +767,7 @@ class StreamingBooks:
                             bids,asks,_=old; side=c['side']; levels=bids if side=='BUY' else asks if side=='SELL' else None
                             if levels is None: continue
                             price,size=float(c['price']),float(c['size'])
+                            if not (math.isfinite(price) and math.isfinite(size) and 0<price<1 and size>=0): continue
                             if size>0: levels[price]=size
                             else: levels.pop(price,None)
                             self.books[token]=(bids,asks,t)
@@ -818,6 +820,7 @@ class RadarFeed:
     def __init__(self,feed):
         self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}; self.btc_history=deque(maxlen=3900); self.offsets57={5:deque(maxlen=120),15:deque(maxlen=120),60:deque(maxlen=120)}; self.trend_results={}; self.trend_episodes59={n:deque(maxlen=300) for n in TREND_WINDOWS}; self.trend_previous59={}; self.upcoming={}; self.upcoming_errors={}; self.trend_states={n:(AdaptiveFive() if n==5 else SustainedTrend()) for n in TREND_WINDOWS}; self.bg=background_v35()
         self.stream_diagnostics={}
+        self.btc_error=""; self.btc_error_count=0
         for n,state in self.trend_states.items(): state.confirm=TREND_WINDOWS[n][-1]
         threading.Thread(target=self.sample_btc,daemon=True).start()
         for n in (5,15,60):
@@ -860,8 +863,11 @@ class RadarFeed:
                                 if duration>=TREND_WINDOWS[k][0]: self.trend_episodes59[k].append((prev[1]['side'],duration))
                             self.trend_previous59[k]=(stamp,dict(b))
                         self.trend_results=results
-            except Exception:
-                pass
+                        self.btc_error=""
+            except Exception as exc:
+                with self.lock:
+                    self.btc_error=str(exc)[:180]; self.btc_error_count+=1
+                SCALPER_LOG.warning("BTC trend sampling failed: %s", exc)
             time.sleep(1)
     def next_bias(self,n,now):
         with self.lock: result=self.trend_results.get(n)
@@ -892,18 +898,19 @@ class RadarFeed:
                             fallback=dict(zip(('up','down'),pool.map(read_book,[market['tokens']['up'],market['tokens']['down']])))
                             rest_at=time.time()
                         books=fallback
-                    if any(time.time()-b['ts']>8 for b in books.values()): raise ValueError('Stale market feed')
+                    if any(not 0<=time.time()-b['ts']<=3 for b in books.values()): raise ValueError('Stale market feed')
                     last,oracle,_,_=self.feed.snapshot(); t=time.time()
                     if t>=end: raise ValueError('Market rolled over')
                     btc=last[1] if last and 0<=t-last[0]<=10 else None
-                    if not hist or (books['up'].get('source')=='WebSocket' and t-hist[-1][0]>=.20) or (books['up'].get('source')!='WebSocket' and t-rest_at<.15):
-                        hist.append((t,btc,*[(books[s]['bid']+books[s]['ask'])/2 for s in ('up','down')]))
+                    stamp=max(b['ts'] for b in books.values())
+                    if not hist or stamp>hist[-1][0]:
+                        hist.append((stamp,btc,*[(books[s]['bid']+books[s]['ask'])/2 for s in ('up','down')]))
                     with self.lock: self.rows[n]=(market,books,list(hist)); self.errors.pop(n,None)
                     retry=0
                 except Exception as e:
                     with self.lock: self.rows.pop(n,None); self.errors[n]=str(e)[:180]
                     retry=min(retry+1,5)
-                time.sleep(.25 if not retry else min(15,2**retry))
+                time.sleep(.25 if not retry else min(2,.25*2**retry))
     def run_upcoming(self,n):
         market=None; hist=deque(maxlen=4000); stream=None; fallback=None; rest_at=0
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -925,11 +932,12 @@ class RadarFeed:
                             fallback=dict(zip(('up','down'),pool.map(read_book,[market['tokens']['up'],market['tokens']['down']])))
                             rest_at=time.time()
                         books=fallback
-                    if any(time.time()-b['ts']>8 for b in books.values()): raise ValueError('Stale market feed')
+                    if any(not 0<=time.time()-b['ts']<=3 for b in books.values()): raise ValueError('Stale market feed')
                     t=time.time()
                     if t>=start.timestamp(): raise ValueError('Upcoming round has opened')
-                    if not hist or (books['up'].get('source')=='WebSocket' and t-hist[-1][0]>=.20) or (books['up'].get('source')!='WebSocket' and t-rest_at<.15):
-                        hist.append((t,None,*[(books[k]['bid']+books[k]['ask'])/2 for k in ('up','down')]))
+                    stamp=max(b['ts'] for b in books.values())
+                    if not hist or stamp>hist[-1][0]:
+                        hist.append((stamp,None,*[(books[k]['bid']+books[k]['ask'])/2 for k in ('up','down')]))
                     with self.lock:
                         self.upcoming[n]=(market,books,list(hist)); self.upcoming_errors.pop(n,None)
                 except Exception as e:
@@ -1682,9 +1690,10 @@ PRICE_HORIZONS58={5:(3,5,7,10,15,30,60,90,120),15:(3,5,7,10,15,30,60,120,180,300
 def price_features58(row,n,now,settle=None):
     market,books,hist=row
     recent=[x for x in hist if 0<=now-x[0]<=120]
-    if len(recent)<8 or recent[-1][0]-recent[0][0]<15 or now-recent[-1][0]>8 or any(y[0]-x[0]>12 for x,y in zip(recent,recent[1:])): return None
+    if len(recent)<8 or recent[-1][0]-recent[0][0]<15 or now-recent[-1][0]>3 or any(y[0]-x[0]>12 for x,y in zip(recent,recent[1:])): return None
     b=books['up']; d=books['down']
-    if any(not 0<=now-q['ts']<=8 or q['ask']-q['bid']>.08 for q in (b,d)): return None
+    if any(not 0<=now-q['ts']<=3 or q['ask']-q['bid']>.08 for q in (b,d)): return None
+    if abs(b['ts']-d['ts'])>2: return None
     mids=np.array([x[2] for x in recent]); times=np.array([x[0] for x in recent]); dt=np.diff(times)
     if np.any(dt<=0): return None
     p=float(mids[-1]); short=mids[times>=times[-1]-15]; long=mids[times>=times[-1]-60]
@@ -2069,7 +2078,7 @@ def price_panel58(radar,row,n,now,data):
     st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · minimum 10 pp / 7s · no fixed limit")
     if log:
         with st.expander('Current-round publication history',expanded=False):
-            for old in reversed(log):
+            for old in reversed(log[-20:]):
                 legs=trend_legs60(old)
                 st.caption(f"Update {old['count']} · {max(0,int(end-old['created']))}s remaining at publication · "+(' / '.join(f"{r['side']} {r['entry']:.1%} → {r['exit']:.1%}" for r in legs) or 'Trend withdrawn'))
     if batch and trend_legs60(batch):
@@ -2142,7 +2151,7 @@ def next_price_panel583(radar,row,n,now,start):
         price_visual581(batch['f'],batch['visual'],begin,n,origin_label='Opening (est.)',batch=batch,live_now=now)
         if len(history)>1:
             with st.expander('Earlier pre-opening forecasts',expanded=False):
-                for old in reversed(history[:-1]):
+                for old in reversed(history[-21:-1]):
                     lo=min(r['low'] for r in old['visual']); hi=max(r['high'] for r in old['visual'])
                     st.caption(f"UP {lo:.1%}–{hi:.1%} / DOWN {1-hi:.1%}–{1-lo:.1%} · published {begin-old['created']:.0f}s before opening")
         st.caption('Forecast horizons start at next opening. Upcoming quote extrapolation; no verified settlement reference; adaptive endpoint model activates only after validation.')
@@ -2201,6 +2210,10 @@ def live_diagnostics611(radar,n,now,row,upcoming,errors,upcoming_errors):
             methods=sorted(set(r.get('method','') for r in batch.get('visual',[])))
             st.caption('Last current forecast methods: '+' | '.join(methods))
         else: st.caption('No current forecast batch yet')
+        with radar.lock:
+            btc_error=getattr(radar,'btc_error',''); btc_errors=getattr(radar,'btc_error_count',0)
+        if btc_error: st.warning('BTC trend engine: '+btc_error)
+        st.caption(f'BTC trend engine errors since startup: {btc_errors}')
         st.caption('These are live readiness indicators, not proof of predictive accuracy or profit.')
 
 def radar_panel():
@@ -2231,9 +2244,9 @@ def radar_panel():
                 start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min')+pd.Timedelta(minutes=n)
                 bias=radar.next_bias(n,now)
                 row=rows.get(n); current_end=start.timestamp()
-                current_valid=bool(row and abs(row[0]['end']-current_end)<2 and now<row[0]['end'] and all(0<=now-b['ts']<=15 for b in row[1].values()))
+                current_valid=bool(row and abs(row[0]['end']-current_end)<2 and now<row[0]['end'] and all(0<=now-b['ts']<=3 for b in row[1].values()))
                 upcoming_row=upcoming.get(n)
-                upcoming_valid=bool(upcoming_row and abs(upcoming_row[0]['end']-(start+pd.Timedelta(minutes=n)).timestamp())<2 and now<start.timestamp())
+                upcoming_valid=bool(upcoming_row and abs(upcoming_row[0]['end']-(start+pd.Timedelta(minutes=n)).timestamp())<2 and now<start.timestamp() and all(0<=now-b['ts']<=3 for b in upcoming_row[1].values()))
                 try:
                     live_diagnostics611(radar,n,now,row if current_valid else None,upcoming_row if upcoming_valid else None,errors,upcoming_errors)
                 except Exception as exc:
