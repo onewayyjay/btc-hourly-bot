@@ -942,7 +942,7 @@ class RadarFeed:
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed_v601_fix(): return RadarFeed(live_v44())
+def radar_feed_v613(): return RadarFeed(live_v44())
 
 def trend_stage(hist,n,bias):
     if not bias or bias['side']=='NEUTRAL' or not hist: return None
@@ -2173,8 +2173,8 @@ def score_pre59(rows,now):
 def live_diagnostics611(radar,n,now,row,upcoming,errors,upcoming_errors):
     with st.expander('Live intelligence verification',expanded=False):
         for label,key,r,err in [('Current','current',row,errors),('Next round','next',upcoming,upcoming_errors)]:
-            with radar.lock: stream=radar.stream_diagnostics.get((n,key))
-            d=stream.diagnostics() if stream else None
+            with radar.lock: stream=getattr(radar,'stream_diagnostics',{}).get((n,key))
+            d=stream.diagnostics() if stream and callable(getattr(stream,'diagnostics',None)) else None
             st.markdown('**'+label+' feed**')
             if d:
                 st.caption(f"Socket {'connected' if d['connected'] else 'disconnected'} · {d['messages']} messages · {d['reconnects']} reconnects · last message {d['age']}s ago · {d['books']}/2 books · book ages {d['book_ages']}s")
@@ -2207,7 +2207,7 @@ def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB WebSocket · 250 ms quote sampling target · REST fallback · experimental micro-trend and order-flow forecasts; no profit guarantee.')
     learning_panel61()
-    radar=radar_feed_v601_fix()
+    radar=radar_feed_v613()
     if 'radar_positions54' not in st.session_state: st.session_state.radar_positions54=[]
     with st.expander("Paper research settings",expanded=False):
         shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
@@ -2234,7 +2234,10 @@ def radar_panel():
                 current_valid=bool(row and abs(row[0]['end']-current_end)<2 and now<row[0]['end'] and all(0<=now-b['ts']<=15 for b in row[1].values()))
                 upcoming_row=upcoming.get(n)
                 upcoming_valid=bool(upcoming_row and abs(upcoming_row[0]['end']-(start+pd.Timedelta(minutes=n)).timestamp())<2 and now<start.timestamp())
-                live_diagnostics611(radar,n,now,row if current_valid else None,upcoming_row if upcoming_valid else None,errors,upcoming_errors)
+                try:
+                    live_diagnostics611(radar,n,now,row if current_valid else None,upcoming_row if upcoming_valid else None,errors,upcoming_errors)
+                except Exception as exc:
+                    st.warning('Diagnostic panel unavailable ('+type(exc).__name__+'); prediction dashboard continues.')
                 st.markdown('#### Current market · live cash-out')
                 st.caption(f"{max(0,int(current_end-now))//60}:{max(0,int(current_end-now))%60:02d} remaining · trend: {bias['side'] if bias else 'Unavailable'}")
                 compact_cashout(row if current_valid else None,n,bias,now,shares,fee,low,high)
