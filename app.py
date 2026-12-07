@@ -734,6 +734,77 @@ def opening_forecast(price,sigma,seconds):
     width=price*max(sigma,.0001)*math.sqrt(seconds/60)
     return price,max(0,price-width),price+width
 
+class StreamingBooks:
+    """Public market channel; isolated per contract pair, REST fallback outside class."""
+    def __init__(self,tokens):
+        self.tokens=set(map(str,tokens)); self.lock=threading.Lock(); self.books={}; self.flow={}; self.stop=threading.Event(); self.ws=None
+        self.thread=threading.Thread(target=self.run,daemon=True); self.thread.start()
+    def close(self):
+        self.stop.set()
+        if self.ws: self.ws.close()
+    def message(self,ws,raw):
+        if raw in ('PING','PONG'): return
+        try: events=json.loads(raw)
+        except (ValueError,TypeError): return
+        for e in (events if isinstance(events,list) else [events]):
+            try:
+                kind=e.get('event_type'); t=float(e['timestamp'])/1000; now=time.time()
+                if not -1<=now-t<=15: continue
+                with self.lock:
+                    if kind=='book':
+                        token=str(e['asset_id'])
+                        if token not in self.tokens: continue
+                        old=self.books.get(token)
+                        if old and t<old[2]: continue
+                        self.books[token]=({float(x['price']):float(x['size']) for x in e['bids'] if float(x['size'])>0},{float(x['price']):float(x['size']) for x in e['asks'] if float(x['size'])>0},t)
+                    elif kind=='price_change':
+                        for c in e.get('price_changes',[]):
+                            token=str(c['asset_id']); old=self.books.get(token)
+                            if not old or t<old[2]: continue
+                            bids,asks,_=old; side=c['side']; levels=bids if side=='BUY' else asks if side=='SELL' else None
+                            if levels is None: continue
+                            price,size=float(c['price']),float(c['size'])
+                            if size>0: levels[price]=size
+                            else: levels.pop(price,None)
+                            self.books[token]=(bids,asks,t)
+                    elif kind=='last_trade_price':
+                        token=str(e['asset_id']); side=e['side']; size=float(e['size'])
+                        if token in self.tokens and side in ('BUY','SELL') and math.isfinite(size) and size>0:
+                            self.flow.setdefault(token,deque(maxlen=2000)).append((t,size if side=='BUY' else -size))
+            except (KeyError,ValueError,TypeError,AttributeError): continue
+    def run(self):
+        while not self.stop.is_set():
+            with self.lock: self.books.clear(); self.flow.clear()
+            def opened(ws):
+                ws.send(json.dumps({'assets_ids':sorted(self.tokens),'type':'market','initial_dump':True}))
+                def heartbeat():
+                    while not self.stop.wait(9):
+                        if not ws.sock or not ws.sock.connected: break
+                        try: ws.send('PING')
+                        except Exception: break
+                threading.Thread(target=heartbeat,daemon=True).start()
+            self.ws=websocket.WebSocketApp('wss://ws-subscriptions-clob.polymarket.com/ws/market',on_open=opened,on_message=self.message)
+            try:
+                if not self.stop.is_set(): self.ws.run_forever(ping_interval=20,ping_timeout=10)
+            except Exception: pass
+            with self.lock: self.books.clear(); self.flow.clear()
+            self.stop.wait(1)
+    def get(self,tokens):
+        now=time.time(); out={}
+        with self.lock:
+            for side,token in tokens.items():
+                item=self.books.get(str(token))
+                if not item: return None
+                bids,asks,t=item
+                if not bids or not asks or not 0<=now-t<=3: return None
+                bid,ask=max(bids),min(asks)
+                if not 0<bid<=ask<1: return None
+                bd=sum(bids[x] for x in sorted(bids,reverse=True)[:5]); ad=sum(asks[x] for x in sorted(asks)[:5])
+                trades=[v for stamp,v in self.flow.get(str(token),()) if 0<=now-stamp<=5]
+                flow=sum(trades)/max(1,sum(abs(v) for v in trades)) if trades else 0.
+                out[side]=dict(bid=bid,ask=ask,bs=bids[bid],az=asks[ask],ts=t,depth=(bd-ad)/max(1e-9,bd+ad),flow=flow,trade_n=len(trades),source='WebSocket')
+        return out
+
 class RadarFeed:
     def __init__(self,feed):
         self.feed=feed; self.lock=threading.Lock(); self.rows={}; self.errors={}; self.btc_history=deque(maxlen=3900); self.offsets57={5:deque(maxlen=120),15:deque(maxlen=120),60:deque(maxlen=120)}; self.trend_results={}; self.trend_episodes59={n:deque(maxlen=300) for n in TREND_WINDOWS}; self.trend_previous59={}; self.upcoming={}; self.upcoming_errors={}; self.trend_states={n:(AdaptiveFive() if n==5 else SustainedTrend()) for n in TREND_WINDOWS}; self.bg=background_v35()
@@ -792,28 +863,38 @@ class RadarFeed:
         moves,structure=features
         return dict(zip(("fast","short","primary","broad"),moves),structure=structure,side="NEUTRAL",health="Partial history",partial=True,pending=None)
     def run(self,n):
-        market=None; hist=deque(maxlen=2400); retry=0
+        market=None; hist=deque(maxlen=16000); retry=0; stream=None; fallback=None; rest_at=0
         with ThreadPoolExecutor(max_workers=2) as pool:
             while True:
                 try:
                     now=pd.Timestamp.now(tz='UTC'); start=now.floor(f'{n}min'); end=(start+pd.Timedelta(minutes=n)).timestamp()
                     if market is None or market['end']!=end:
                         market=None; hist.clear()
+                        if stream: stream.close(); stream=None
+                        fallback=None; rest_at=0
                         with self.lock: self.rows.pop(n,None)
                         market=discover_market(start,n)
-                    books=dict(zip(('up','down'),pool.map(read_book,[market['tokens']['up'],market['tokens']['down']])))
+                        stream=StreamingBooks(market['tokens'].values())
+                    books=stream.get(market['tokens']) if stream else None
+                    if books is None:
+                        if fallback is None or time.time()-rest_at>=2:
+                            fallback=dict(zip(('up','down'),pool.map(read_book,[market['tokens']['up'],market['tokens']['down']])))
+                            rest_at=time.time()
+                        books=fallback
+                    if any(time.time()-b['ts']>8 for b in books.values()): raise ValueError('Stale market feed')
                     last,oracle,_,_=self.feed.snapshot(); t=time.time()
                     if t>=end: raise ValueError('Market rolled over')
                     btc=last[1] if last and 0<=t-last[0]<=10 else None
-                    hist.append((t,btc,*[(books[s]['bid']+books[s]['ask'])/2 for s in ('up','down')]))
+                    if not hist or (books['up'].get('source')=='WebSocket' and t-hist[-1][0]>=.20) or (books['up'].get('source')!='WebSocket' and t-rest_at<.15):
+                        hist.append((t,btc,*[(books[s]['bid']+books[s]['ask'])/2 for s in ('up','down')]))
                     with self.lock: self.rows[n]=(market,books,list(hist)); self.errors.pop(n,None)
                     retry=0
                 except Exception as e:
                     with self.lock: self.rows.pop(n,None); self.errors[n]=str(e)[:180]
                     retry=min(retry+1,5)
-                time.sleep(2 if not retry else min(15,2**retry))
+                time.sleep(.25 if not retry else min(15,2**retry))
     def run_upcoming(self,n):
-        market=None; hist=deque(maxlen=900)
+        market=None; hist=deque(maxlen=4000); stream=None; fallback=None; rest_at=0
         with ThreadPoolExecutor(max_workers=2) as pool:
             while True:
                 try:
@@ -821,18 +902,28 @@ class RadarFeed:
                     end=(start+pd.Timedelta(minutes=n)).timestamp()
                     if market is None or market['end']!=end:
                         market=None; hist.clear()
+                        if stream: stream.close(); stream=None
+                        fallback=None; rest_at=0
                         with self.lock: self.upcoming.pop(n,None)
                         market=discover_market(start,n)
-                    books=dict(zip(('up','down'),pool.map(read_book,[market['tokens']['up'],market['tokens']['down']])))
+                        stream=StreamingBooks(market['tokens'].values())
+                    books=stream.get(market['tokens']) if stream else None
+                    if books is None:
+                        if fallback is None or time.time()-rest_at>=2:
+                            fallback=dict(zip(('up','down'),pool.map(read_book,[market['tokens']['up'],market['tokens']['down']])))
+                            rest_at=time.time()
+                        books=fallback
+                    if any(time.time()-b['ts']>8 for b in books.values()): raise ValueError('Stale market feed')
                     t=time.time()
                     if t>=start.timestamp(): raise ValueError('Upcoming round has opened')
-                    hist.append((t,None,*[(books[k]['bid']+books[k]['ask'])/2 for k in ('up','down')]))
+                    if not hist or (books['up'].get('source')=='WebSocket' and t-hist[-1][0]>=.20) or (books['up'].get('source')!='WebSocket' and t-rest_at<.15):
+                        hist.append((t,None,*[(books[k]['bid']+books[k]['ask'])/2 for k in ('up','down')]))
                     with self.lock:
                         self.upcoming[n]=(market,books,list(hist)); self.upcoming_errors.pop(n,None)
                 except Exception as e:
                     with self.lock:
                         self.upcoming.pop(n,None); self.upcoming_errors[n]=str(e)[:180]
-                time.sleep(3 if n in self.upcoming else 10)
+                time.sleep(.25 if n in self.upcoming else 3)
     def get_upcoming(self):
         with self.lock: return self.upcoming.copy(),self.upcoming_errors.copy()
     def get(self):
@@ -1574,7 +1665,7 @@ def compact_cashout(row,n,bias,now,shares,fee,low,high,pre=False):
     st.markdown('<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">'+''.join(cells)+'</div>',unsafe_allow_html=True)
 
 
-PRICE_HORIZONS58={5:(15,30,60,90,120),15:(30,60,120,180,300),60:(60,120,300,600,900)}
+PRICE_HORIZONS58={5:(3,5,7,10,15,30,60,90,120),15:(3,5,7,10,15,30,60,120,180,300),60:(3,5,7,10,15,30,60,120,300,600,900)}
 
 def price_features58(row,n,now,settle=None):
     market,books,hist=row
@@ -1588,8 +1679,15 @@ def price_features58(row,n,now,settle=None):
     if len(short)<3 or len(long)<4: return None
     velocity=float((short[-1]-short[0])/max(1,times[-1]-times[times>=times[-1]-15][0])); slow=float((long[-1]-long[0])/max(1,times[-1]-times[times>=times[-1]-60][0]))
     vol=float(np.sqrt(np.mean(np.diff(mids)**2/dt))); pressure=float((b['bs']-b['az'])/max(1e-9,b['bs']+b['az']))
+    streaming=all(q.get('source')=='WebSocket' for q in (b,d))
+    def speed(seconds):
+        mask=times>=times[-1]-seconds; tt=times[mask]; mm=mids[mask]
+        return float((mm[-1]-mm[0])/(tt[-1]-tt[0])) if len(tt)>=3 and tt[-1]-tt[0]>=seconds*.65 else None
+    micro=speed(3) if streaming else None; mid_speed=speed(7) if streaming else None
+    depth=(b.get('depth',0)-d.get('depth',0))/2 if streaming else 0.
+    flow=(b.get('flow',0)-d.get('flow',0))/2 if streaming else 0.
     rem=market['end']-now; s=float(settle['p']) if settle else p
-    return dict(p=p,down=float(recent[-1][3]),velocity=velocity,slow=slow,vol=vol,pressure=pressure,settle=s,verified=settle is not None,remaining=rem,stamp=float(times[-1]),feature=[p,velocity*30,slow*60,vol*math.sqrt(30),pressure,s,rem/(60*n)])
+    return dict(micro=micro,mid_speed=mid_speed,depth=depth,flow=flow,streaming=streaming,p=p,down=float(recent[-1][3]),velocity=velocity,slow=slow,vol=vol,pressure=pressure,settle=s,verified=settle is not None,remaining=rem,stamp=float(times[-1]),feature=[p,velocity*30,slow*60,vol*math.sqrt(30),pressure,s,rem/(60*n)])
 
 def price_prediction58(f,h,records,n):
     # Separate point and path-extrema estimates; no entry bands, fees or cash-out targets.
@@ -1637,7 +1735,7 @@ def countdown_status592(window,end,now,invalid=False):
 
 
 MIN_TREND_MOVE = 0.10  # absolute probability movement: 10 percentage points
-MIN_TREND_SECONDS = 10.0  # minimum modeled entry-to-peak duration
+MIN_TREND_SECONDS = 7.0  # minimum modeled entry-to-peak duration
 
 def trend_legs60(batch):
     """Ordered material endpoint moves, not cumulative uncertainty extrema."""
@@ -1673,7 +1771,7 @@ def trend_cards60(batch,now,invalid=False):
     from html import escape
     legs=trend_legs60(batch); cards=[]
     if not legs:
-        st.caption('No projected trend meeting both 10 percentage points and 10 seconds · scanning continues.')
+        st.caption('No projected trend meeting both 10 percentage points and 7 seconds · scanning continues.')
     for i in range(len(legs)):
         r=legs[i]; color='#16a34a' if r['side']=='UP' else '#dc2626'
         status=countdown_status592(r['entry_window'],batch['end'],now,invalid)
@@ -1683,7 +1781,7 @@ def trend_cards60(batch,now,invalid=False):
     if batch and batch.get('visual'):
         factors=[r['cal_factor'] for r in batch['visual'] if 'cal_factor' in r]
         if factors: st.caption(f'Movement calibration: {min(factors):.0%}–{max(factors):.0%} of raw projected change · experimental shrinkage, not confidence.')
-    st.caption('Minimum modeled duration 10s; endpoint separation does not establish continuous movement or a 10s price hold. Ordered endpoint scenarios, not trained turning-point times. Countdown bins are coarse; midpoint levels exclude spreads and fees. Paper observation only.')
+    st.caption('Minimum modeled duration 7s; endpoint separation does not establish continuous movement or a 7s price hold. Ordered endpoint scenarios, not trained turning-point times. Countdown bins are coarse; midpoint levels exclude spreads and fees. Paper observation only.')
 
 
 def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fresh quotes.', origin_label='Published', batch=None, live_now=None, invalid=False):
@@ -1716,7 +1814,7 @@ def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fres
     st.caption('Locked forecast from publication time. Dashed lines connect estimated endpoints; highs/lows are estimated extrema, not executable quotes.')
 
 # Event-driven publication; spacing is a noise filter, not a round quota.
-PRICE_SPACING582={5:8,15:10,60:15}
+PRICE_SPACING582={5:2,15:2,60:2}
 PRICE_PRELEAD583={5:(60,10),15:(120,15),60:(300,30)}
 
 def forecast_changed602(old,new,n,now):
@@ -1730,7 +1828,7 @@ def forecast_changed602(old,new,n,now):
     if now>=max(r['due'] for r in old['visual']): return True
     if [r['side'] for r in legs]!=[r['side'] for r in prior]: return True
     if old['f']['verified']!=new['f']['verified']: return True
-    return any(abs(a['entry']-b['entry'])>=.04 or abs(a['exit']-b['exit'])>=.04 or abs(a['finish']-b['finish'])>=max(20,PRICE_SPACING582[n]*3) for a,b in zip(legs,prior))
+    return any(abs(a['entry']-b['entry'])>=.04 or abs(a['exit']-b['exit'])>=.04 or abs(a['finish']-b['finish'])>=max(3,PRICE_SPACING582[n]*2) for a,b in zip(legs,prior))
 
 
 # Shared BTC state survives contract rollover; no old contract midpoint is transferred.
@@ -1785,6 +1883,14 @@ def calibration601(records,n,h,origin,verified,stamp,p,raw):
 def calibrated_prediction601(f,h,records,n,ctx,lead=0,origin='current',learn_stamp=None):
     raw,lo,hi,method=cross_prediction59(f,h,records if origin=='current' else [],n,ctx,lead)
     p=f['p']; stamp=f['stamp'] if learn_stamp is None else learn_stamp
+    if f.get('micro') is not None and f.get('mid_speed') is not None:
+        # Experimental short-lived pressure impulse; decay before next-round opening.
+        m=f['micro']; v=f['mid_speed']; depth=f.get('depth',0); flow=f.get('flow',0)
+        decay=math.exp(-max(0,lead)/8) if origin=='pre' else 1.
+        impulse=(.65*m+.35*v)*8*(1-math.exp(-h/8))+.035*(.6*depth+.4*flow)*(1-math.exp(-h/5))
+        blend=.65*math.exp(-max(0,h-10)/35)*decay
+        raw=float(np.clip((1-blend)*raw+blend*(p+float(np.clip(impulse,-.30,.30))),.01,.99))
+        method+=' + micro/order flow' 
     k,count=calibration601(records,n,h,origin,f['verified'],stamp,p,raw)
     center=float(np.clip(p+k*(raw-p),.01,.99))
     return center,min(lo,p,center),max(hi,p,center),method+f' · shrink {k:.0%} ({count} rounds)',raw,k,count
@@ -1808,8 +1914,8 @@ def price_panel58(radar,row,n,now,data):
         if r['n']!=n: continue
         if row and row[0]['slug']==r['slug']:
             for x in row[2]:
-                if r['last']<x[0]<=r['due']+4:
-                    if x[0]-r['last']>8: r['gap']=True
+                if r['last']<x[0]<=r['due']+(1 if r['h']<=15 else 4):
+                    if x[0]-r['last']>(2 if r['h']<=15 else 8): r['gap']=True
                     r['last']=x[0]; r['samples'].append(float(x[2]))
                     if x[0]>=r['due']:
                         if not r['gap']:
@@ -1841,7 +1947,7 @@ def price_panel58(radar,row,n,now,data):
         if key[1]<now-7200: history.pop(key,None)
     log=history.setdefault((n,end),[])
     if f is not None:
-        horizons=[h for h in PRICE_HORIZONS58[n] if f['remaining']>h+8]
+        horizons=[h for h in PRICE_HORIZONS58[n] if f['remaining']>h+2 and (h>=15 or f.get('streaming'))]
         if horizons and (not batch or f['stamp']>batch.get('quote_stamp',batch['created'])):
             count=(len(pre) if batch is None else batch['count'])+1
             ctx=cross_context59(radar,n,now)
@@ -1856,7 +1962,8 @@ def price_panel58(radar,row,n,now,data):
                 batch=candidate; rounds[n]=batch; log.append(batch)
                 for r in visual if trend_legs60(batch) else []:
                     pending[(n,end,count,r['h'])]=dict(r,samples=list(r['samples']))
-    st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · minimum 10 pp / 10s · no fixed limit")
+    st.caption('Feed: '+('WebSocket · micro-trend enabled' if f and f.get('micro') is not None and f.get('mid_speed') is not None else 'WebSocket · warming up' if f and f.get('streaming') else 'REST fallback / warming up') )
+    st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · minimum 10 pp / 7s · no fixed limit")
     if log:
         with st.expander('Current-round publication history',expanded=False):
             for old in reversed(log):
@@ -1910,7 +2017,7 @@ def next_price_panel583(radar,row,n,now,start):
                 opening,_,_,_,_,_,_=calibrated_prediction601(f,quote_lead,[],n,ctx,origin="pre_open")
                 anchor=dict(f,p=opening,down=1-opening,settle=opening,verified=False,stamp=begin,remaining=60*n)
                 visual=[]; count=len(history)+1
-                horizons=PRICE_HORIZONS58[n]+((150,) if n==5 else ())
+                horizons=tuple(h for h in PRICE_HORIZONS58[n] if h>=15 or f.get('streaming'))+((150,) if n==5 else ())
                 for h in horizons:
                     baseline_anchor=dict(anchor,p=base_open,down=1-base_open,settle=base_open)
                     baseline=price_prediction58(baseline_anchor,h,[],n)
@@ -1925,8 +2032,9 @@ def next_price_panel583(radar,row,n,now,start):
                     for r in visual if trend_legs60(batch) else []:
                         baseline=price_prediction58(baseline_anchor,r['h'],[],n)
                         trials[(n,end,count,r['h'])]=dict(r,n=n,slug=row[0]['slug'],begin=begin,last=begin,samples=[],gap=False,baseline_pred=baseline[0],baseline_low=max(.01,baseline[1]-pad),baseline_high=min(.99,baseline[2]+pad))
-    st.caption(f"Opens {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')} · continuous pre-opening scan · {len(history)} updates · minimum 10 pp / 10s · no fixed limit")
-    if batch and trend_legs60(batch):
+    st.caption('Feed: '+('WebSocket · micro-trend enabled' if f and f.get('micro') is not None and f.get('mid_speed') is not None else 'WebSocket · warming up' if f and f.get('streaming') else 'REST fallback / warming up'))
+    st.caption(f"Opens {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')} · continuous pre-opening scan · {len(history)} updates · minimum 10 pp / 7s · no fixed limit")
+    if batch and f is not None and trend_legs60(batch):
         st.caption(f"Locked forecast · published {begin-batch['created']:.0f}s before opening · projected opening UP {batch['f']['p']:.1%}")
         price_visual581(batch['f'],batch['visual'],begin,n,origin_label='Opening (est.)',batch=batch,live_now=now)
         if len(history)>1:
@@ -1948,8 +2056,8 @@ def score_pre59(rows,now):
         row=rows.get(r['n'])
         if row and row[0]['slug']==r['slug']:
             for x in row[2]:
-                if r['last']<x[0]<=r['due']+4:
-                    if x[0]-r['last']>8: r['gap']=True
+                if r['last']<x[0]<=r['due']+(1 if r['h']<=15 else 4):
+                    if x[0]-r['last']>(2 if r['h']<=15 else 8): r['gap']=True
                     r['last']=x[0]
                     r['samples'].append(float(x[2]))
                     if x[0]>=r['due']:
@@ -1961,14 +2069,14 @@ def score_pre59(rows,now):
 
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
-    st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
+    st.caption('Public CLOB WebSocket · 250 ms quote sampling target · REST fallback · experimental micro-trend and order-flow forecasts; no profit guarantee.')
     radar=radar_feed_v601_fix()
     if 'radar_positions54' not in st.session_state: st.session_state.radar_positions54=[]
     with st.expander("Paper research settings",expanded=False):
         shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
         fee=st.number_input('Assumed total round-trip fee per share ($)',min_value=0.,max_value=1.,value=.02,step=.01,format='%.3f')
         low,high=st.slider('Low-price observation band (%)',1,99,(20,50))
-    @st.fragment(run_every='2s')
+    @st.fragment(run_every='0.75s')
     def show():
         rows,errors=radar.get(); upcoming,upcoming_errors=radar.get_upcoming(); now=time.time(); positions=st.session_state.radar_positions54
         update_movement_trials(rows,now,shares)
