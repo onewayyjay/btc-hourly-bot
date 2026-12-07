@@ -1674,6 +1674,9 @@ def trend_cards60(batch,now,invalid=False):
         peakstatus=countdown_status592(r['exit_window'],batch['end'],now,invalid)
         cards.append(f'''<div style="border:1px solid rgba(128,128,128,.35);border-radius:12px;padding:12px;min-height:190px;box-sizing:border-box;font-variant-numeric:tabular-nums"><strong>Predicted trend #{i+1} · <span style="color:{color}">{r['side']}</span></strong><div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px"><div><small>Paper entry midpoint</small><div style="font-size:30px;font-weight:700">{r['entry']:.1%}</div><small>Entry · countdown</small><div style="font-weight:650">{countdown_label592(r['entry_window'])}</div><small>{escape(status)}</small></div><div><small>Paper cash-out midpoint</small><div style="font-size:30px;font-weight:700">{r['exit']:.1%}</div><small>Peak · countdown</small><div style="font-weight:650">{countdown_label592(r['exit_window'])}</div><small>{escape(peakstatus)}</small></div></div><div style="margin-top:8px;font-size:13px">Projected move +{(r['exit']-r['entry'])*100:.1f} pp · endpoint separation {r['finish']-r['start']:.0f}s</div></div>''')
     st.html('<div style="display:grid;gap:8px">'+''.join(cards)+'</div>')
+    if batch and batch.get('visual'):
+        factors=[r['cal_factor'] for r in batch['visual'] if 'cal_factor' in r]
+        if factors: st.caption(f'Movement calibration: {min(factors):.0%}–{max(factors):.0%} of raw projected change · experimental shrinkage, not confidence.')
     st.caption('Ordered endpoint scenarios, not trained turning-point times. Countdown bins are coarse; midpoint levels exclude spreads and fees. Paper observation only.')
 
 
@@ -1760,6 +1763,26 @@ def cross_prediction59(f,h,records,n,ctx,lead=0):
     c=adjust(center); lo=min(f['p'],c,adjust(low)); hi=max(f['p'],c,adjust(high))
     return c,lo,hi,method+' + shared BTC trend'
 
+# Experimental movement shrinkage; learn only from completed, comparable rounds.
+CAL_PRIOR601={5:.55,15:.65,60:.70}
+
+def calibration601(records,n,h,origin,verified,stamp,p,raw):
+    prior=CAL_PRIOR601[n]*(1 if verified else .85)
+    sign=1 if raw>=p else -1
+    eligible=[r for r in records if r.get('n')==n and r.get('h')==h and r.get('origin')==origin and r.get('verified')==verified and r['due']+4<stamp and r.get('raw_pred') is not None and r.get('actual') is not None and r.get('p') is not None and sign*(r['raw_pred']-r['p'])>=.03]
+    rows=list({r['slug']:r for r in sorted(eligible,key=lambda r:r['due'])}.values())[-100:]
+    if len(rows)<15: return prior,len(rows)
+    ratios=[(r['actual']-r['p'])/(r['raw_pred']-r['p']) for r in rows]
+    fitted=float(np.clip(np.median(ratios),0,1)); weight=len(rows)/(len(rows)+30)
+    return (1-weight)*prior+weight*fitted,len(rows)
+
+def calibrated_prediction601(f,h,records,n,ctx,lead=0,origin='current',learn_stamp=None):
+    raw,lo,hi,method=cross_prediction59(f,h,records if origin=='current' else [],n,ctx,lead)
+    p=f['p']; stamp=f['stamp'] if learn_stamp is None else learn_stamp
+    k,count=calibration601(records,n,h,origin,f['verified'],stamp,p,raw)
+    center=float(np.clip(p+k*(raw-p),.01,.99))
+    return center,min(lo,p,center),max(hi,p,center),method+f' · shrink {k:.0%} ({count} rounds)',raw,k,count
+
 def cross_summary59(batch):
     c=(batch or {}).get('ctx'); v=(batch or {}).get('visual',[])
     moves=[]
@@ -1821,8 +1844,8 @@ def price_panel58(radar,row,n,now,data):
             visual=[]
             for h in horizons:
                 baseline=price_prediction58(f,h,done,n)
-                center,low,high,method=cross_prediction59(f,h,done,n,ctx)
-                r=dict(baseline_pred=baseline[0],baseline_low=baseline[1],baseline_high=baseline[2],origin="current",n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
+                center,low,high,method,raw,k,cal_n=calibrated_prediction601(f,h,done,n,ctx)
+                r=dict(raw_pred=raw,cal_factor=k,cal_n=cal_n,baseline_pred=baseline[0],baseline_low=baseline[1],baseline_high=baseline[2],origin="current",n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
                 pending[(n,end,count,h)]=r
                 visual.append(dict(r))
             batch=dict(ctx=ctx,end=end,count=count,created=now,f=dict(f),visual=visual,slug=slug,slot=sum(now-(end-60*n)>=t for t in PRICE_CHECKPOINT583[n]))
@@ -1852,6 +1875,8 @@ def price_panel58(radar,row,n,now,data):
     if r:
         st.caption(f"Completed {len(r)} · endpoint MAE {100*np.mean([abs(x['pred']-x['actual']) for x in r]):.2f} pp vs unchanged-price baseline {100*np.mean([abs(x['p']-x['actual']) for x in r]):.2f} pp")
     else: st.caption('Accuracy not yet measured; forecasts are experimental.')
+    cal=[x for x in r if 'raw_pred' in x]
+    if cal: st.caption(f"Calibrated vs raw endpoint MAE: {100*np.mean([abs(x['pred']-x['actual']) for x in cal]):.2f} vs {100*np.mean([abs(x['raw_pred']-x['actual']) for x in cal]):.2f} pp ({len(cal)} endpoints)")
     paired=[x for x in r if 'baseline_pred' in x]
     if paired: st.caption(f"Shared-trend MAE {100*np.mean([abs(x['pred']-x['actual']) for x in paired]):.2f} pp vs independent {100*np.mean([abs(x['baseline_pred']-x['actual']) for x in paired]):.2f} pp ({len(paired)} matched trials)")
 
@@ -1872,16 +1897,16 @@ def next_price_panel583(radar,row,n,now,start):
             if 0<quote_lead<=PRICE_PRELEAD583[n][0]+8:
                 ctx=cross_context59(radar,n,now)
                 base_open,_,_,_=price_prediction58(f,quote_lead,[],n)
-                opening,_,_,_=cross_prediction59(f,quote_lead,[],n,ctx)
+                opening,_,_,_,_,_,_=calibrated_prediction601(f,quote_lead,[],n,ctx,origin="pre_open")
                 anchor=dict(f,p=opening,down=1-opening,settle=opening,verified=False,stamp=begin,remaining=60*n)
                 visual=[]; count=len(history)+1
                 horizons=PRICE_HORIZONS58[n]+((150,) if n==5 else ())
                 for h in horizons:
                     baseline_anchor=dict(anchor,p=base_open,down=1-base_open,settle=base_open)
                     baseline=price_prediction58(baseline_anchor,h,[],n)
-                    pred,lo,hi,method=cross_prediction59(anchor,h,[],n,ctx,quote_lead)
+                    pred,lo,hi,method,raw,k,cal_n=calibrated_prediction601(anchor,h,st.session_state.get("price59_pre_done",[]),n,ctx,quote_lead,origin="pre",learn_stamp=now)
                     pad=f['vol']*math.sqrt(quote_lead)*.8
-                    r=dict(h=h,due=begin+h,pred=pred,low=max(.01,lo-pad),high=min(.99,hi+pad),method=method)
+                    r=dict(origin="pre",p=anchor["p"],verified=False,raw_pred=raw,cal_factor=k,cal_n=cal_n,h=h,due=begin+h,pred=pred,low=max(.01,lo-pad),high=min(.99,hi+pad),method=method)
                     visual.append(r)
                     trials=st.session_state.setdefault('price59_pre_trials',{})
                     trials[(n,end,slot,h)]=dict(r,n=n,slug=row[0]['slug'],begin=begin,last=begin,samples=[],gap=False,baseline_pred=baseline[0],baseline_low=max(.01,baseline[1]-pad),baseline_high=min(.99,baseline[2]+pad))
@@ -2078,8 +2103,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V6.0 · 5m / 15m / 1h',page_icon='📈')
-    st.title('BTC Hybrid V6.0 · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V6.0.1 · 5m / 15m / 1h',page_icon='📈')
+    st.title('BTC Hybrid V6.0.1 · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     legacy_enabled=st.checkbox('Show legacy hourly research (optional)',value=False)
