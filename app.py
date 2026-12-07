@@ -1663,15 +1663,15 @@ def trend_legs60(batch):
         # Midpoint forecasts are not executable ask/bid estimates.
         if exit-entry>=.03:
             legs.append(dict(side=side,entry=entry,exit=exit,entry_window=window(a),exit_window=window(b),start=t,finish=u))
-    return legs[:2]
+    return legs
 
 
 def trend_cards60(batch,now,invalid=False):
     from html import escape
     legs=trend_legs60(batch); cards=[]
-    for i in range(2):
-        if i>=len(legs):
-            cards.append(f'<div style="border:1px solid rgba(128,128,128,.35);border-radius:12px;padding:12px;min-height:190px;box-sizing:border-box"><strong>Predicted trend #{i+1}</strong><p>No supported distinct movement projected.</p></div>'); continue
+    if not legs:
+        st.caption('No supported distinct movement projected · scanning continues.')
+    for i in range(len(legs)):
         r=legs[i]; color='#16a34a' if r['side']=='UP' else '#dc2626'
         status=countdown_status592(r['entry_window'],batch['end'],now,invalid)
         peakstatus=countdown_status592(r['exit_window'],batch['end'],now,invalid)
@@ -1712,22 +1712,22 @@ def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fres
     st.html(''.join(parts))
     st.caption('Locked forecast from publication time. Dashed lines connect estimated endpoints; highs/lows are estimated extrema, not executable quotes.')
 
-PRICE_LIMIT582={5:2,15:3,60:4}
-PRICE_SPACING582={5:45,15:120,60:300}
-PRICE_CHECKPOINT583={5:(),15:(300,),60:(900,1800)}
+# Event-driven publication; spacing is a noise filter, not a round quota.
+PRICE_SPACING582={5:8,15:10,60:15}
 PRICE_PRELEAD583={5:(60,10),15:(120,15),60:(300,30)}
 
-def pre_slot591(n,lead):
-    first,second=PRICE_PRELEAD583[n]
-    return 2 if 0<lead<=second else 1 if second<lead<=first else 0
-
-def publish_gate582(batch,f,n,now):
-    elapsed=now-(int(now)//(60*n))*60*n
-    slot=sum(elapsed>=t for t in PRICE_CHECKPOINT583[n])
-    if not slot: return False
-    if batch is None: return True
-    if slot<=batch.get('slot',0): return False
-    return batch['count']<PRICE_LIMIT582[n] and now-batch['created']>=PRICE_SPACING582[n]
+def forecast_changed602(old,new,n,now):
+    legs=trend_legs60(new)
+    if old is None: return bool(legs)
+    if new['quote_stamp']<=old.get('quote_stamp',old['created']): return False
+    if now-old['created']<PRICE_SPACING582[n]: return False
+    prior=trend_legs60(old)
+    if not legs: return bool(prior)  # withdrawal, not a new trend
+    if not prior or old.get('pre')!=new.get('pre'): return True
+    if now>=max(r['due'] for r in old['visual']): return True
+    if [r['side'] for r in legs]!=[r['side'] for r in prior]: return True
+    if old['f']['verified']!=new['f']['verified']: return True
+    return any(abs(a['entry']-b['entry'])>=.04 or abs(a['exit']-b['exit'])>=.04 or abs(a['finish']-b['finish'])>=max(20,PRICE_SPACING582[n]*3) for a,b in zip(legs,prior))
 
 
 # Shared BTC state survives contract rollover; no old contract midpoint is transferred.
@@ -1839,9 +1839,13 @@ def price_panel58(radar,row,n,now,data):
             sigma=float(np.log(data[0].close).diff().dropna().tail(60).std())
             settle=settlement_read(tick[1],target[0],row[0]['end']-now,now-tick[0],sigma,None)
         f=price_features58(row,n,now,settle)
+    history=state.setdefault('event_history602',{})
+    for key in list(history):
+        if key[1]<now-7200: history.pop(key,None)
+    log=history.setdefault((n,end),[])
     if f is not None:
         horizons=[h for h in PRICE_HORIZONS58[n] if f['remaining']>h+8]
-        if horizons and publish_gate582(batch,f,n,now):
+        if horizons and (not batch or f['stamp']>batch.get('quote_stamp',batch['created'])):
             count=(len(pre) if batch is None else batch['count'])+1
             ctx=cross_context59(radar,n,now)
             visual=[]
@@ -1849,12 +1853,18 @@ def price_panel58(radar,row,n,now,data):
                 baseline=price_prediction58(f,h,done,n)
                 center,low,high,method,raw,k,cal_n=calibrated_prediction601(f,h,done,n,ctx)
                 r=dict(raw_pred=raw,cal_factor=k,cal_n=cal_n,baseline_pred=baseline[0],baseline_low=baseline[1],baseline_high=baseline[2],origin="current",n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
-                pending[(n,end,count,h)]=r
                 visual.append(dict(r))
-            batch=dict(ctx=ctx,end=end,count=count,created=now,f=dict(f),visual=visual,slug=slug,slot=sum(now-(end-60*n)>=t for t in PRICE_CHECKPOINT583[n]))
-            rounds[n]=batch
-    count=batch['count'] if batch else 0
-    st.caption(f"Prediction {count} of {PRICE_LIMIT582[n]} · {PRICE_LIMIT582[n]-count} remaining this round")
+            candidate=dict(ctx=ctx,end=end,count=count,created=now,f=dict(f),visual=visual,slug=slug,quote_stamp=f['stamp'])
+            if forecast_changed602(batch,candidate,n,now):
+                batch=candidate; rounds[n]=batch; log.append(batch)
+                for r in visual:
+                    pending[(n,end,count,r['h'])]=dict(r,samples=list(r['samples']))
+    st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · no fixed limit")
+    if log:
+        with st.expander('Current-round publication history',expanded=False):
+            for old in reversed(log):
+                legs=trend_legs60(old)
+                st.caption(f"Update {old['count']} · {max(0,int(end-old['created']))}s remaining at publication · "+(' / '.join(f"{r['side']} {r['entry']:.1%} → {r['exit']:.1%}" for r in legs) or 'Trend withdrawn'))
     if batch:
         visual=batch['visual']; original=batch['f']; age=max(0,int(now-batch['created']))
         expired=now>=max(r['due'] for r in visual)
@@ -1871,9 +1881,9 @@ def price_panel58(radar,row,n,now,data):
             table=[{'Horizon':f"{r['h']}s",'UP forecast':f"{r['pred']:.1%}",'UP low–high':f"{r['low']:.1%}–{r['high']:.1%}",'DOWN forecast*':f"{1-r['pred']:.1%}",'DOWN low–high*':f"{1-r['high']:.1%}–{1-r['low']:.1%}",'Model':r['method']} for r in visual]
             st.dataframe(pd.DataFrame(table),hide_index=True,use_container_width=True,height=218)
     else:
-        st.caption('No pre-opening prediction was available.' if n==5 else 'Waiting for scheduled checkpoint and sufficient fresh observations.')
+        st.caption('Scanning for a supported trend and sufficient fresh observations.')
         price_visual581(n=n)
-    st.caption('DOWN is the complement of modeled UP midpoint. Limits apply per app session and active round; forecasts cover listed horizons, not necessarily the entire remaining round.')
+    st.caption('DOWN is the complement of modeled UP midpoint. No fixed publication quota. History is session-local; forecasts cover listed horizons, not necessarily the entire remaining round.')
     r=[x for x in done if x['n']==n]
     if r:
         st.caption(f"Completed {len(r)} · endpoint MAE {100*np.mean([abs(x['pred']-x['actual']) for x in r]):.2f} pp vs unchanged-price baseline {100*np.mean([abs(x['p']-x['actual']) for x in r]):.2f} pp")
@@ -1892,10 +1902,10 @@ def next_price_panel583(radar,row,n,now,start):
         if key[1]<now-7200: state.pop(key,None)
     history=state.setdefault((n,end),[])
     batch=history[-1] if history else None
-    lead=begin-now; slot=pre_slot591(n,lead); f=None
-    if row and abs(row[0]['end']-end)<2 and slot:
+    lead=begin-now; f=None
+    if row and abs(row[0]['end']-end)<2 and 0<lead<=PRICE_PRELEAD583[n][0]:
         f=price_features58(row,n,now,None)
-        if f is not None and not any(x['pre_slot']==slot for x in history):
+        if f is not None and (not batch or f['stamp']>batch.get('quote_stamp',batch['created'])):
             quote_lead=begin-f['stamp']
             if 0<quote_lead<=PRICE_PRELEAD583[n][0]+8:
                 ctx=cross_context59(radar,n,now)
@@ -1911,22 +1921,25 @@ def next_price_panel583(radar,row,n,now,start):
                     pad=f['vol']*math.sqrt(quote_lead)*.8
                     r=dict(origin="pre",p=anchor["p"],verified=False,raw_pred=raw,cal_factor=k,cal_n=cal_n,h=h,due=begin+h,pred=pred,low=max(.01,lo-pad),high=min(.99,hi+pad),method=method)
                     visual.append(r)
+                candidate=dict(ctx=ctx,end=end,created=now,f=anchor,visual=visual,slug=row[0]['slug'],count=count,pre=True,quote_stamp=f['stamp'])
+                if forecast_changed602(batch,candidate,n,now):
+                    batch=candidate; history.append(batch)
                     trials=st.session_state.setdefault('price59_pre_trials',{})
-                    trials[(n,end,slot,h)]=dict(r,n=n,slug=row[0]['slug'],begin=begin,last=begin,samples=[],gap=False,baseline_pred=baseline[0],baseline_low=max(.01,baseline[1]-pad),baseline_high=min(.99,baseline[2]+pad))
-                batch=dict(ctx=ctx,end=end,created=now,f=anchor,visual=visual,slug=row[0]['slug'],count=count,pre_slot=slot,pre=True,slot=0)
-                history.append(batch)
-    first,second=PRICE_PRELEAD583[n]
-    st.caption(f"Opens {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')} · checkpoints {first}s and {second}s before opening · {len(history)}/2 pre-opening forecasts")
+                    for r in visual:
+                        baseline=price_prediction58(baseline_anchor,r['h'],[],n)
+                        trials[(n,end,count,r['h'])]=dict(r,n=n,slug=row[0]['slug'],begin=begin,last=begin,samples=[],gap=False,baseline_pred=baseline[0],baseline_low=max(.01,baseline[1]-pad),baseline_high=min(.99,baseline[2]+pad))
+    st.caption(f"Opens {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')} · continuous pre-opening scan · {len(history)} updates · no fixed limit")
     if batch:
         st.caption(f"Locked forecast · published {begin-batch['created']:.0f}s before opening · projected opening UP {batch['f']['p']:.1%}")
         price_visual581(batch['f'],batch['visual'],begin,n,origin_label='Opening (est.)',batch=batch,live_now=now)
         if len(history)>1:
-            with st.expander('Earlier pre-opening forecast',expanded=False):
-                old=history[0]; lo=min(r['low'] for r in old['visual']); hi=max(r['high'] for r in old['visual'])
-                st.caption(f"UP {lo:.1%}–{hi:.1%} / DOWN {1-hi:.1%}–{1-lo:.1%} · published {begin-old['created']:.0f}s before opening")
+            with st.expander('Earlier pre-opening forecasts',expanded=False):
+                for old in reversed(history[:-1]):
+                    lo=min(r['low'] for r in old['visual']); hi=max(r['high'] for r in old['visual'])
+                    st.caption(f"UP {lo:.1%}–{hi:.1%} / DOWN {1-hi:.1%}–{1-lo:.1%} · published {begin-old['created']:.0f}s before opening")
         st.caption('Forecast horizons start at next opening. Upcoming quote extrapolation; no verified settlement reference or trained next-round model.')
     else:
-        st.caption('Waiting for scheduled window and sufficient fresh upcoming quotes.')
+        st.caption('Scanning within pre-opening window; waiting for a supported trend and fresh quotes.')
         price_visual581(n=n,origin_label='Opening (est.)')
         st.caption('No forecast if upcoming quotes are unavailable or insufficient.')
 
