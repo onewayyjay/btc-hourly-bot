@@ -1564,6 +1564,87 @@ def compact_cashout(row,n,bias,now,shares,fee,low,high,pre=False):
     st.markdown('<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">'+''.join(cells)+'</div>',unsafe_allow_html=True)
 
 
+PRICE_HORIZONS58={5:(15,30,60,90,120),15:(30,60,120,180,300),60:(60,120,300,600,900)}
+
+def price_features58(row,n,now,settle=None):
+    market,books,hist=row
+    recent=[x for x in hist if 0<=now-x[0]<=120]
+    if len(recent)<8 or recent[-1][0]-recent[0][0]<15 or now-recent[-1][0]>8 or any(y[0]-x[0]>12 for x,y in zip(recent,recent[1:])): return None
+    b=books['up']; d=books['down']
+    if any(not 0<=now-q['ts']<=8 or q['ask']-q['bid']>.08 for q in (b,d)): return None
+    mids=np.array([x[2] for x in recent]); times=np.array([x[0] for x in recent]); dt=np.diff(times)
+    if np.any(dt<=0): return None
+    p=float(mids[-1]); short=mids[times>=times[-1]-15]; long=mids[times>=times[-1]-60]
+    if len(short)<3 or len(long)<4: return None
+    velocity=float((short[-1]-short[0])/max(1,times[-1]-times[times>=times[-1]-15][0])); slow=float((long[-1]-long[0])/max(1,times[-1]-times[times>=times[-1]-60][0]))
+    vol=float(np.sqrt(np.mean(np.diff(mids)**2/dt))); pressure=float((b['bs']-b['az'])/max(1e-9,b['bs']+b['az']))
+    rem=market['end']-now; s=float(settle['p']) if settle else p
+    return dict(p=p,down=float(recent[-1][3]),velocity=velocity,slow=slow,vol=vol,pressure=pressure,settle=s,verified=settle is not None,remaining=rem,stamp=float(times[-1]),feature=[p,velocity*30,slow*60,vol*math.sqrt(30),pressure,s,rem/(60*n)])
+
+def price_prediction58(f,h,records,n):
+    # Separate point and path-extrema estimates; no entry bands, fees or cash-out targets.
+    p=f['p']; drift=(.65*f['velocity']+.35*f['slow'])*min(h,45)+.12*(f['settle']-p)*min(1,h/60)+.012*f['pressure']*min(1,h/30)
+    center=float(np.clip(p+drift,.01,.99)); width=max(.005,f['vol']*math.sqrt(h)*.8)
+    low=float(np.clip(min(p,center)-width,.01,.99)); high=float(np.clip(max(p,center)+width,.01,.99))
+    # Only completed, previously observed trials; compare like markets and horizons.
+    candidates=[r for r in records if r['n']==n and r['h']==h and r.get('actual') is not None and r['due']<f['stamp'] and r['verified']==f['verified']]
+    if len(candidates)>=30 and len({r['slug'] for r in candidates})>=3:
+        scale=np.array([.18,.12,.15,.06,.7,.25,.35]); x=np.array(f['feature']); dist=np.array([np.linalg.norm((np.array(r['feature'])-x)/scale) for r in candidates]); idx=np.argsort(dist)[:25]
+        if dist[idx[-1]]<=3:
+            w=1/(.25+dist[idx]); w=w/w.sum(); analog=[candidates[i] for i in idx]
+            center,low,high=[float(np.clip(p+np.dot(w,[r[k]-r['p'] for r in analog]),.01,.99)) for k in ('actual','actual_low','actual_high')]
+            low=min(low,center,p); high=max(high,center,p)
+            return center,low,high,'Historical analog · 25 samples'
+    return center,low,high,'Heuristic · uncalibrated'
+
+def price_panel58(radar,row,n,now,data):
+    state=st.session_state.setdefault('price58',{'pending':{},'done':[],'latest':{}}); pending=state['pending']; done=state['done']; latest=state['latest']
+    st.markdown('**Independent market percentage forecast**')
+    # Resolve against sampled midpoint history, never extrapolate through settlement or missing data.
+    for key,r in list(pending.items()):
+        if r['n']!=n: continue
+        if row and row[0]['slug']==r['slug']:
+            for x in row[2]:
+                if r['last']<x[0]<=r['due']+4:
+                    if x[0]-r['last']>8: r['gap']=True
+                    r['last']=x[0]; r['samples'].append(float(x[2]))
+                    if x[0]>=r['due']:
+                        if not r['gap']:
+                            r.update(actual=float(x[2]),actual_low=min(r['samples']),actual_high=max(r['samples']))
+                            done.append({k:v for k,v in r.items() if k!='samples'})
+                        pending.pop(key,None); break
+        if key in pending and now>r['due']+8: pending.pop(key,None)
+    if len(done)>6000: del done[:-6000]
+    if not row: st.caption('Waiting for fresh quotes.'); return
+    settle=None
+    start=pd.Timestamp.fromtimestamp(now,tz='UTC').floor(f'{n}min'); opening=opening_feed_v57(); target,_=opening.get(n,start)
+    with radar.feed.lock: tick=radar.feed.oracle
+    if n==60: tick=opening.hourly(start)
+    if target and tick and data is not None:
+        sigma=float(np.log(data[0].close).diff().dropna().tail(60).std())
+        settle=settlement_read(tick[1],target[0],row[0]['end']-now,now-tick[0],sigma,None)
+    f=price_features58(row,n,now,settle)
+    if f is None: st.caption('Collecting continuous fresh midpoint observations.'); return
+    slug=row[0]['slug']; table=[]
+    for h in PRICE_HORIZONS58[n]:
+        if f['remaining']<=h+8: continue
+        key=(n,h); old=latest.get(key)
+        # Fixed snapshots for each horizon: no moving goalposts during evaluation.
+        if not old or old['slug']!=slug or (now>=old['due'] and key not in pending):
+            center,low,high,method=price_prediction58(f,h,done,n)
+            old=dict(n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
+            pending[key]=old; latest[key]=old
+        table.append({'Horizon':f'{h}s','UP forecast':f"{old['pred']:.1%}",'UP low–high':f"{old['low']:.1%}–{old['high']:.1%}",'DOWN forecast*':f"{1-old['pred']:.1%}",'DOWN low–high*':f"{1-old['high']:.1%}–{1-old['low']:.1%}",'Due in':f"{max(0,int(old['due']-now))}s",'Model':old['method']})
+    st.caption(f"Live midpoint UP {f['p']:.1%} / DOWN {f['down']:.1%} · settlement reference {'available' if f['verified'] else 'unavailable'}")
+    if table: st.dataframe(pd.DataFrame(table),hide_index=True,use_container_width=True,height=218)
+    else: st.caption('Too close to expiration for a full forecast horizon.')
+    st.caption('*DOWN is the complement of the modeled UP midpoint, not an independently fitted quote. Low/high are estimated sampled path extremes, not confidence bounds or executable prices.')
+    r=[x for x in done if x['n']==n]
+    if r:
+        st.caption(f"Completed {len(r)} · endpoint MAE {100*np.mean([abs(x['pred']-x['actual']) for x in r]):.2f} pp vs unchanged-price baseline {100*np.mean([abs(x['p']-x['actual']) for x in r]):.2f} pp")
+    else: st.caption('Accuracy not yet measured; forecasts are experimental.')
+
+
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
@@ -1599,6 +1680,8 @@ def radar_panel():
                 with st.container(height=160):
                     st.markdown('**Major movement radar · paper scenarios**')
                     scenario_panel(radar,row if current_valid else None,n,bias,now,shares,fee,forecast_data)
+                with st.container(height=380):
+                    price_panel58(radar,row if current_valid else None,n,now,forecast_data)
                 st.markdown('#### Next-round settlement forecast')
                 with st.container(height=340):
                     next_settlement_panel(radar,n,now,bias,start,forecast_extra,forecast_data)
@@ -1642,6 +1725,11 @@ def radar_panel():
         with st.expander("Forecast trials and outcome entry",expanded=False):
             with st.container(height=400):
                 next_trials_panel(now)
+                price_records=st.session_state.get('price58',{}).get('done',[])
+                if price_records:
+                    st.download_button('Export independent price forecast trials',pd.DataFrame(price_records).to_csv(index=False),'price58.csv','text/csv')
+                    for (pn,ph),rr in pd.DataFrame(price_records).groupby(['n','h']):
+                        st.caption(f'{pn}m / {ph}s: {len(rr)} trials · point MAE {100*(rr.pred-rr.actual).abs().mean():.2f} pp · baseline {100*(rr.p-rr.actual).abs().mean():.2f} pp · low/high MAE {100*(rr.low-rr.actual_low).abs().mean():.2f}/{100*(rr.high-rr.actual_high).abs().mean():.2f} pp')
                 movement=list(st.session_state.get('movement_trials57',{}).values())
                 if movement:
                     st.caption(f'Major movement trials: {len(movement)} · observed dips {sum(r["dip_seen"] is not None for r in movement)} · subsequent recovery bids {sum(r["recovery_seen"] is not None for r in movement)}')
@@ -1705,8 +1793,8 @@ def radar_panel():
 
 
 if __name__=='__main__':
-    st.set_page_config(page_title='BTC Hybrid V5.7 · 5m / 15m / 1h',page_icon='📈')
-    st.title('BTC Hybrid V5.7 · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
+    st.set_page_config(page_title='BTC Hybrid V5.8 · 5m / 15m / 1h',page_icon='📈')
+    st.title('BTC Hybrid V5.8 · 5m / 15m / 1h'); st.caption('Paper research only • experimental, uncalibrated models • no trading')
     radar_panel()
     st.divider()
     legacy_enabled=st.checkbox('Show legacy hourly research (optional)',value=False)
