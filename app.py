@@ -769,7 +769,10 @@ class RadarFeed:
                                 results[n]=(now,state.update(now,*features,extra))
                             else: results[n]=(now,state.update(now,*features))
                     with self.lock:
+                        if not hasattr(self,"trend_episodes59"): self.trend_episodes59={}
+                        if not hasattr(self,"trend_previous59"): self.trend_previous59={}
                         for k,(stamp,b) in results.items():
+                            self.trend_episodes59.setdefault(k,deque(maxlen=300))
                             prev=self.trend_previous59.get(k)
                             if prev and 0<stamp-prev[0]<=4 and prev[1]['side'] in ('UP','DOWN') and prev[1]['side']!=b['side']:
                                 duration=float(prev[1].get('duration',0))
@@ -836,7 +839,7 @@ class RadarFeed:
         with self.lock: return self.rows.copy(),self.errors.copy()
 
 @st.cache_resource
-def radar_feed_v57(): return RadarFeed(live_v44())
+def radar_feed_v601_fix(): return RadarFeed(live_v44())
 
 def trend_stage(hist,n,bias):
     if not bias or bias['side']=='NEUTRAL' or not hist: return None
@@ -1742,7 +1745,7 @@ def cross_context59(radar,n,now):
     extra=radar.feed.extras(); flow=extra.get('pressure_ratio_30')
     if flow is not None and math.isfinite(flow) and sign*flow<-.25: opposing=True
     age=max(0,float(main.get('duration',0)))
-    with radar.lock: episodes=list(radar.trend_episodes59[n])
+    with radar.lock: episodes=list(getattr(radar,"trend_episodes59",{}).get(n,()))
     comparable=[duration-age for direction,duration in episodes if direction==main['side'] and duration>=age]
     duration_band=tuple(float(x) for x in np.quantile(comparable,[.25,.75])) if len(comparable)>=15 else None
     stage='Exhaustion warning' if opposing else 'Formation' if age<short else 'Acceleration' if a>max(.01,b*1.5) else 'Continuation'
@@ -1949,7 +1952,7 @@ def score_pre59(rows,now):
 def radar_panel():
     st.subheader('Trend Opportunity Radar · paper research')
     st.caption('Public CLOB snapshots every ~2 seconds, separate from the existing 250 ms BTC engine. Trend labels are heuristic, not probabilities or forecasts of profit.')
-    radar=radar_feed_v57()
+    radar=radar_feed_v601_fix()
     if 'radar_positions54' not in st.session_state: st.session_state.radar_positions54=[]
     with st.expander("Paper research settings",expanded=False):
         shares=st.number_input('Paper shares per entry',min_value=1.,max_value=1000.,value=10.,step=1.)
