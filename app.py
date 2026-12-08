@@ -1877,6 +1877,57 @@ def safe_chart_observations(history, origin, horizon, side, live_now=None):
     return sorted(points.items())
 
 
+def lifecycle_path(batch, now, invalid=False):
+    """Read-only endpoint interpretation; never manufactures a reversal or confidence."""
+    if invalid or not batch or not batch.get('visual'): return []
+    origin=float(batch['f']['stamp']); end=float(batch['end']); n=batch['n']
+    points=[(origin,float(batch['f']['p']))]
+    for r in sorted(batch['visual'],key=lambda r:r['due']):
+        t,p=float(r['due']),float(r['pred'])
+        if points[-1][0]<t<end and math.isfinite(p) and 0<=p<=1: points.append((t,p))
+    if len(points)<2 or now>=points[-1][0]: return []
+    def window(i):
+        return (max(0,int(math.ceil(end-points[max(0,i-1)][0]))),max(0,int(math.floor(end-points[i][0]))))
+    pivots=[0]; extreme=0; direction=0
+    for i in range(1,len(points)):
+        delta=points[i][1]-points[extreme][1]
+        if not direction:
+            if abs(delta)>=.03: direction=1 if delta>0 else -1; extreme=i
+        elif direction*delta>0: extreme=i
+        elif direction*delta<=-.03:
+            pivots.append(extreme); direction=-direction; extreme=i
+    if extreme>pivots[-1]: pivots.append(extreme)
+    result=[]
+    for a,b in zip(pivots,pivots[1:]):
+        t,p=points[a]; u,q=points[b]; sign=1 if q>p else -1
+        if u-t<trend_duration(n) or abs(q-p)<MIN_TREND_MOVE-1e-9 or u<=now: continue
+        first=next(i for i in range(a+1,b+1) if sign*(points[i][1]-p)>=MIN_TREND_MOVE-1e-9)
+        targets=[dict(price=points[first][1] if sign>0 else 1-points[first][1],window=window(first),due=points[first][0])]
+        if b!=first and sign*(q-points[first][1])>=.03-1e-9:
+            targets.append(dict(price=q if sign>0 else 1-q,window=window(b),due=u))
+        result.append(dict(side='UP' if sign>0 else 'DOWN',start=t,finish=u,base=p if sign>0 else 1-p,formation=window(a+1),targets=targets,peak=window(b),boundary=b==len(points)-1))
+    return result
+
+
+def lifecycle_panel(batch,now,invalid=False):
+    with st.expander('Experimental · trend timing and extension',expanded=True):
+        legs=lifecycle_path(batch,now,invalid)
+        if not legs:
+            st.caption('No fresh qualifying lifecycle forecast. No reversal inferred.'); return
+        for i,leg in enumerate(legs):
+            st.markdown(f"**{leg['side']} contract · modeled phase {i+1}**")
+            st.caption(f"Anchor midpoint {leg['base']:.1%} · first modeled movement interval {countdown_label592(leg['formation'])}")
+            for j,target in enumerate(leg['targets']):
+                label='Primary threshold' if j==0 else 'Extended target'
+                status='elapsed' if now>=target['due'] else 'projected'
+                st.write(f"{label}: {target['price']:.1%} · {countdown_label592(target['window'])} ({status})")
+            st.caption(('Horizon endpoint (not a confirmed peak): ' if leg['boundary'] else 'Modeled local extreme: ')+countdown_label592(leg['peak']))
+            if i+1<len(legs) and legs[i+1]['side']!=leg['side'] and legs[i+1]['start']==leg['finish']:
+                st.caption('Modeled opposite phase: '+legs[i+1]['side']+' · '+countdown_label592(legs[i+1]['formation']))
+            else: st.caption('Reversal timing: insufficient modeled evidence')
+        st.caption('Experimental interpretation of existing forecast endpoints, not independent timing predictions or calibrated probabilities. Windows are checkpoint intervals, not guaranteed first-hit times. DOWN uses the modeled complement. Paper research only.')
+
+
 def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fresh quotes.', origin_label='Published', batch=None, live_now=None, invalid=False, observed_history=()):
     # Fixed-size, server-rendered SVG; no browser scripts or additional dependencies.
     from html import escape
@@ -1910,6 +1961,7 @@ def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fres
     parts.append('</svg>')
     trend_cards60(batch if batch else {'n':n},live_now if live_now is not None else now,invalid)
     cross_summary59(batch)
+    lifecycle_panel(batch, live_now if live_now is not None else now, invalid)
     st.html(''.join(parts))
     st.caption('Locked forecast from publication time. Dashed lines connect estimated endpoints; solid lines show available observed midpoints. Missing samples are skipped. Highs/lows are estimated extrema, not executable quotes.')
 

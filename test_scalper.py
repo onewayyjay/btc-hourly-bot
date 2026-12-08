@@ -6,7 +6,7 @@ import numpy as np
 
 def load():
     tree=ast.parse(Path(__file__).with_name('app.py').read_text())
-    names={'price_features58','trend_legs60','StreamingBooks','trend_duration','structural_gate','price_prediction58'}
+    names={'price_features58','trend_legs60','StreamingBooks','trend_duration','structural_gate','price_prediction58','lifecycle_path'}
     selected=[x for x in tree.body if isinstance(x,(ast.FunctionDef,ast.ClassDef)) and x.name in names]
     ns=dict(np=np,math=math,time=time,json=json,threading=threading,deque=deque,MIN_TREND_MOVE=.10,MIN_TREND_SECONDS=7.,TREND_MINUTES_SECONDS={5:7,15:45,60:120})
     exec(compile(ast.Module(body=selected,type_ignores=[]),'app.py','exec'),ns)
@@ -63,3 +63,20 @@ def test_long_warmup():
 def test_structural_drift():
     f=dict(p=.5,velocity=-.005,slow=.001,broad=.001,settle=.5,pressure=0,vol=.001,stamp=100,verified=False)
     for n,h in [(15,90),(60,240)]: assert N['price_prediction58'](f,h,[],n)[0]>.5
+
+
+def lifecycle_batch(n=15):
+    return dict(n=n,f=dict(stamp=100,p=.4),end=1000,visual=[dict(due=145,pred=.51),dict(due=190,pred=.65),dict(due=235,pred=.50)])
+def test_lifecycle_extension_and_reversal():
+    legs=N['lifecycle_path'](lifecycle_batch(),100)
+    assert len(legs)==2 and legs[0]['side']=='UP' and legs[1]['side']=='DOWN'
+    assert len(legs[0]['targets'])==2 and legs[0]['targets'][1]['price']==.65
+    assert legs[0]['targets'][0]['window']==(900,855)
+def test_lifecycle_stale_expiry():
+    assert not N['lifecycle_path'](lifecycle_batch(),100,True)
+    assert not N['lifecycle_path'](lifecycle_batch(),235)
+def test_lifecycle_no_invented_reversal():
+    b=lifecycle_batch(); b['visual'].pop(); legs=N['lifecycle_path'](b,100)
+    assert len(legs)==1 and legs[0]['boundary']
+def test_lifecycle_respects_duration():
+    assert not N['lifecycle_path'](lifecycle_batch(60),100)
