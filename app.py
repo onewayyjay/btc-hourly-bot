@@ -1689,8 +1689,8 @@ PRICE_HORIZONS58={5:(3,5,7,10,15,20,30,45),15:(45,60,90,120,180),60:(120,180,240
 
 def price_features58(row,n,now,settle=None):
     market,books,hist=row
-    recent=[x for x in hist if 0<=now-x[0]<={5:120,15:180,60:600}[n]]
-    if len(recent)<8 or recent[-1][0]-recent[0][0]<15 or now-recent[-1][0]>3 or any(y[0]-x[0]>12 for x,y in zip(recent,recent[1:])): return None
+    recent=[x for x in hist if 0<=now-x[0]<={5:30,15:180,60:600}[n]]
+    if len(recent)<8 or recent[-1][0]-recent[0][0]<(7 if n==5 else 15) or now-recent[-1][0]>3 or any(y[0]-x[0]>12 for x,y in zip(recent,recent[1:])): return None
     b=books['up']; d=books['down']
     if any(not 0<=now-q['ts']<=3 or q['ask']-q['bid']>.08 for q in (b,d)): return None
     if abs(b['ts']-d['ts'])>2: return None
@@ -1705,7 +1705,10 @@ def price_features58(row,n,now,settle=None):
         mask=times>=times[-1]-seconds; tt=times[mask]; mm=mids[mask]
         return float((mm[-1]-mm[0])/(tt[-1]-tt[0])) if len(tt)>=3 and tt[-1]-tt[0]>=seconds*.65 else None
     micro=speed(3) if streaming else None; mid_speed=speed(7) if streaming else None
-    if n==5 and (not streaming or micro is None or mid_speed is None or any(now-q['ts']>1 for q in (b,d)) or abs(b['ts']-d['ts'])>.75 or now-times[-1]>1 or np.max(dt[times[1:]>=times[-1]-7])>1.5): return None
+    if n==5:
+        # Only fast horizons require dense synchronized streaming observations.
+        fast=streaming and micro is not None and mid_speed is not None and all(now-q['ts']<=2 for q in (b,d)) and abs(b['ts']-d['ts'])<=1.5 and now-times[-1]<=2 and np.max(dt[times[1:]>=times[-1]-7])<=2.5
+        if not fast: streaming=False; micro=None; mid_speed=None
     depth=(b.get('depth',0)-d.get('depth',0))/2 if streaming else 0.
     flow=(b.get('flow',0)-d.get('flow',0))/2 if streaming else 0.
     broad=None; medium=None
@@ -2021,7 +2024,7 @@ def cross_prediction59(f,h,records,n,ctx,lead=0):
     return c,lo,hi,method+' + shared BTC trend'
 
 # Experimental movement shrinkage; learn only from completed, comparable rounds.
-CAL_PRIOR601={5:.55,15:.65,60:.70}
+CAL_PRIOR601={5:.75,15:.65,60:.70}
 
 def calibration601(records,n,h,origin,verified,stamp,p,raw):
     prior=CAL_PRIOR601[n]*(1 if verified else .85)
@@ -2099,7 +2102,7 @@ def learning_panel61():
 
 
 def calibrated_prediction601(f,h,records,n,ctx,lead=0,origin='current',learn_stamp=None):
-    if n==5: records=[r for r in records if r.get('model_revision')=='microburst1']
+    if n==5: records=[r for r in records if r.get('model_revision')=='microburst2']
     raw,lo,hi,method=cross_prediction59(f,h,records if origin=='current' else [],n,ctx,lead)
     p=f['p']; stamp=f['stamp'] if learn_stamp is None else learn_stamp
     if n==5 and f.get('micro') is not None and f.get('mid_speed') is not None:
@@ -2162,8 +2165,7 @@ def price_panel58(radar,row,n,now,data):
     if batch and batch['end']!=end:
         rounds.pop(n,None); batch=None
     pre=st.session_state.setdefault('price591_pre',{}).get((n,end),[])
-    if batch is None and pre and n==5:
-        batch=dict(pre[-1],slot=0); rounds[n]=batch
+    # Pre-opening forecasts are separate from active-round publication.
     f=None; slug=None
     if row and abs(row[0]['end']-end)<2:
         slug=row[0]['slug']; settle=None
@@ -2189,18 +2191,29 @@ def price_panel58(radar,row,n,now,data):
             for h in horizons:
                 baseline=price_prediction58(f,h,done,n)
                 center,low,high,method,raw,k,cal_n=calibrated_prediction601(f,h,done,n,ctx)
-                r=dict(model_revision="microburst1" if n==5 else None,raw_pred=raw,cal_factor=k,cal_n=cal_n,baseline_pred=baseline[0],baseline_low=baseline[1],baseline_high=baseline[2],origin="current",n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
+                r=dict(model_revision="microburst2" if n==5 else None,raw_pred=raw,cal_factor=k,cal_n=cal_n,baseline_pred=baseline[0],baseline_low=baseline[1],baseline_high=baseline[2],origin="current",n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
                 visual.append(dict(r))
             candidate=dict(n=n,ctx=ctx,end=end,count=count,created=now,f=dict(f),visual=visual,slug=slug,quote_stamp=f['stamp'])
             if n!=5:
                 accepted,status=structural_gate(gate,n,slug,f,candidate)
                 gate['status']=status
                 if accepted is None: candidate['visual']=[]
+            if n==5:
+                movement=max(abs(r['pred']-f['p']) for r in visual)
+                st.caption(f'5m scan: {len(visual)} horizons · largest anchor-to-endpoint estimate {movement:.1%} (10 pp filter applies to ordered legs) · '+('fast WebSocket mode' if f['streaming'] else 'slower quote mode, 15–45s only'))
+                # Sample all forecasts, including those below publication threshold.
+                last_trial=state.get('microburst_trial_stamp',-1e9)
+                if f['stamp']-last_trial>=5:
+                    state['microburst_trial_stamp']=f['stamp']
+                    for r in visual:
+                        pending[(n,end,'research',f['stamp'],r['h'])]=dict(r,samples=list(r['samples']))
             if forecast_changed602(batch,candidate,n,now):
                 batch=candidate; rounds[n]=batch; log.append(batch)
-                for r in visual if trend_legs60(batch) else []:
-                    pending[(n,end,count,r['h'])]=dict(r,samples=list(r['samples']))
+                if n!=5:
+                    for r in visual if trend_legs60(batch) else []:
+                        pending[(n,end,count,r['h'])]=dict(r,samples=list(r['samples']))
     st.caption('Feed: '+('WebSocket · micro-trend enabled' if f and f.get('micro') is not None and f.get('mid_speed') is not None else 'WebSocket · warming up' if f and f.get('streaming') else 'REST fallback / warming up') )
+    if n==5 and f is None: st.caption('5m scan blocked: needs at least 7s of history, 8 distinct samples, recent synchronized quotes and spread at most 8 pp. Check feed diagnostics.')
     if n!=5: st.caption('Broader trend: '+(gate.get('status','Warming up') if f is not None else 'Stale / warming up — no active forecast'))
     st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · minimum 10 pp / {trend_duration(n)}s · no fixed limit")
     if log:
@@ -2264,7 +2277,7 @@ def next_price_panel583(radar,row,n,now,start):
                     baseline=price_prediction58(baseline_anchor,h,[],n)
                     pred,lo,hi,method,raw,k,cal_n=calibrated_prediction601(anchor,h,st.session_state.get("price59_pre_done",[]),n,ctx,quote_lead,origin="pre",learn_stamp=now)
                     pad=f['vol']*math.sqrt(quote_lead)*.8
-                    r=dict(model_revision="microburst1" if n==5 else None,origin="pre",p=anchor["p"],verified=False,raw_pred=raw,cal_factor=k,cal_n=cal_n,h=h,due=begin+h,pred=pred,low=max(.01,lo-pad),high=min(.99,hi+pad),method=method)
+                    r=dict(model_revision="microburst2" if n==5 else None,origin="pre",p=anchor["p"],verified=False,raw_pred=raw,cal_factor=k,cal_n=cal_n,h=h,due=begin+h,pred=pred,low=max(.01,lo-pad),high=min(.99,hi+pad),method=method)
                     visual.append(r)
                 candidate=dict(n=n,ctx=ctx,end=end,created=now,f=anchor,visual=visual,slug=row[0]['slug'],count=count,pre=True,quote_stamp=f['stamp'])
                 if n!=5:
