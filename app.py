@@ -1685,7 +1685,7 @@ def compact_cashout(row,n,bias,now,shares,fee,low,high,pre=False):
     st.markdown('<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">'+''.join(cells)+'</div>',unsafe_allow_html=True)
 
 
-PRICE_HORIZONS58={5:(3,5,7,10,15,30,60,90,120),15:(45,60,90,120,180),60:(120,180,240,300,450,600)}
+PRICE_HORIZONS58={5:(3,5,7,10,15,20,30,45),15:(45,60,90,120,180),60:(120,180,240,300,450,600)}
 
 def price_features58(row,n,now,settle=None):
     market,books,hist=row
@@ -1705,6 +1705,7 @@ def price_features58(row,n,now,settle=None):
         mask=times>=times[-1]-seconds; tt=times[mask]; mm=mids[mask]
         return float((mm[-1]-mm[0])/(tt[-1]-tt[0])) if len(tt)>=3 and tt[-1]-tt[0]>=seconds*.65 else None
     micro=speed(3) if streaming else None; mid_speed=speed(7) if streaming else None
+    if n==5 and (not streaming or micro is None or mid_speed is None or any(now-q['ts']>1 for q in (b,d)) or abs(b['ts']-d['ts'])>.75 or now-times[-1]>1 or np.max(dt[times[1:]>=times[-1]-7])>1.5): return None
     depth=(b.get('depth',0)-d.get('depth',0))/2 if streaming else 0.
     flow=(b.get('flow',0)-d.get('flow',0))/2 if streaming else 0.
     broad=None; medium=None
@@ -1772,8 +1773,8 @@ def countdown_status592(window,end,now,invalid=False):
 
 
 MIN_TREND_MOVE = 0.10  # absolute probability movement: 10 percentage points
-MIN_TREND_SECONDS = 7.0  # legacy default for five-minute batches
-TREND_MINUTES_SECONDS={5:7,15:45,60:120}
+MIN_TREND_SECONDS = 3.0  # default for five-minute batches
+TREND_MINUTES_SECONDS={5:3,15:45,60:120}
 
 def trend_duration(n): return TREND_MINUTES_SECONDS[n]
 
@@ -1966,7 +1967,7 @@ def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fres
     st.caption('Locked forecast from publication time. Dashed lines connect estimated endpoints; solid lines show available observed midpoints. Missing samples are skipped. Highs/lows are estimated extrema, not executable quotes.')
 
 # Event-driven publication; spacing is a noise filter, not a round quota.
-PRICE_SPACING582={5:2,15:10,60:25}
+PRICE_SPACING582={5:1,15:10,60:25}
 PRICE_PRELEAD583={5:(60,10),15:(120,15),60:(300,30)}
 
 def forecast_changed602(old,new,n,now):
@@ -2098,9 +2099,22 @@ def learning_panel61():
 
 
 def calibrated_prediction601(f,h,records,n,ctx,lead=0,origin='current',learn_stamp=None):
+    if n==5: records=[r for r in records if r.get('model_revision')=='microburst1']
     raw,lo,hi,method=cross_prediction59(f,h,records if origin=='current' else [],n,ctx,lead)
     p=f['p']; stamp=f['stamp'] if learn_stamp is None else learn_stamp
-    if f.get('micro') is not None and f.get('mid_speed') is not None:
+    if n==5 and f.get('micro') is not None and f.get('mid_speed') is not None:
+        # Bounded, decaying microburst impulse; opposing fast momentum reduces continuation.
+        m=f['micro']; v=f['mid_speed']; acceleration=m-v
+        depth=f.get('depth',0); flow=f.get('flow',0)
+        decay=math.exp(-max(0,lead)/5) if origin=='pre' else 1.
+        slope=.75*m+.25*v+.20*acceleration
+        exhaustion=(m*v<0 or (abs(m)<.4*abs(v)))
+        impulse=slope*6*(1-math.exp(-h/6))+.04*(.55*depth+.45*flow)*(1-math.exp(-h/4))
+        if exhaustion: impulse*=.35
+        blend=.80*math.exp(-max(0,h-10)/20)*decay
+        raw=float(np.clip((1-blend)*raw+blend*(p+float(np.clip(impulse,-.30,.30))),.01,.99))
+        method+=' + experimental microburst'
+    elif f.get('micro') is not None and f.get('mid_speed') is not None:
         # Experimental short-lived pressure impulse; decay before next-round opening.
         m=f['micro']; v=f['mid_speed']; depth=f.get('depth',0); flow=f.get('flow',0)
         decay=math.exp(-max(0,lead)/8) if origin=='pre' else 1.
@@ -2167,7 +2181,7 @@ def price_panel58(radar,row,n,now,data):
     gate=state.setdefault('structural_gate',{}).setdefault(n,{})
     if n!=5 and f is None: structural_gate(gate,n,slug,None,None)
     if f is not None:
-        horizons=[h for h in PRICE_HORIZONS58[n] if f['remaining']>h+2 and (h>=15 or f.get('streaming'))]
+        horizons=[h for h in PRICE_HORIZONS58[n] if f['remaining']>h+2 and (h>=15 or f.get('streaming')) and (n!=5 or f['stamp']+h-now>=2)]
         if horizons and (not batch or f['stamp']>batch.get('quote_stamp',batch['created'])):
             count=(len(pre) if batch is None else batch['count'])+1
             ctx=cross_context59(radar,n,now)
@@ -2175,7 +2189,7 @@ def price_panel58(radar,row,n,now,data):
             for h in horizons:
                 baseline=price_prediction58(f,h,done,n)
                 center,low,high,method,raw,k,cal_n=calibrated_prediction601(f,h,done,n,ctx)
-                r=dict(raw_pred=raw,cal_factor=k,cal_n=cal_n,baseline_pred=baseline[0],baseline_low=baseline[1],baseline_high=baseline[2],origin="current",n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
+                r=dict(model_revision="microburst1" if n==5 else None,raw_pred=raw,cal_factor=k,cal_n=cal_n,baseline_pred=baseline[0],baseline_low=baseline[1],baseline_high=baseline[2],origin="current",n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
                 visual.append(dict(r))
             candidate=dict(n=n,ctx=ctx,end=end,count=count,created=now,f=dict(f),visual=visual,slug=slug,quote_stamp=f['stamp'])
             if n!=5:
@@ -2194,7 +2208,7 @@ def price_panel58(radar,row,n,now,data):
             for old in reversed(log[-20:]):
                 legs=trend_legs60(old)
                 st.caption(f"Update {old['count']} · {max(0,int(end-old['created']))}s remaining at publication · "+(' / '.join(f"{r['side']} {r['entry']:.1%} → {r['exit']:.1%}" for r in legs) or 'Trend withdrawn'))
-    if batch and trend_legs60(batch) and (n==5 or (f is not None and horizons and gate.get('status','').endswith('established broader trend') and not batch.get('pre'))):
+    if batch and trend_legs60(batch) and ((n==5 and f is not None and not batch.get('pre') and now<max(r['due'] for r in batch['visual'])) or (n!=5 and f is not None and horizons and gate.get('status','').endswith('established broader trend') and not batch.get('pre'))):
         visual=batch['visual']; original=batch['f']; age=max(0,int(now-batch['created']))
         expired=now>=max(r['due'] for r in visual)
         changed=f is not None and (abs(f['p']-original['p'])>=.08 or abs(f['velocity']-original['velocity'])*30>=.08 or (original['verified'] and (not f['verified'] or abs(f['settle']-original['settle'])>=.12)))
@@ -2244,13 +2258,13 @@ def next_price_panel583(radar,row,n,now,start):
                 opening,_,_,_,_,_,_=calibrated_prediction601(f,quote_lead,[],n,ctx,origin="pre_open")
                 anchor=dict(f,p=opening,down=1-opening,settle=opening,verified=False,stamp=begin,remaining=60*n)
                 visual=[]; count=len(history)+1
-                horizons=tuple(h for h in PRICE_HORIZONS58[n] if h>=15 or f.get('streaming'))+((150,) if n==5 else ())
+                horizons=tuple(h for h in PRICE_HORIZONS58[n] if h>=15 or f.get('streaming'))
                 for h in horizons:
                     baseline_anchor=dict(anchor,p=base_open,down=1-base_open,settle=base_open)
                     baseline=price_prediction58(baseline_anchor,h,[],n)
                     pred,lo,hi,method,raw,k,cal_n=calibrated_prediction601(anchor,h,st.session_state.get("price59_pre_done",[]),n,ctx,quote_lead,origin="pre",learn_stamp=now)
                     pad=f['vol']*math.sqrt(quote_lead)*.8
-                    r=dict(origin="pre",p=anchor["p"],verified=False,raw_pred=raw,cal_factor=k,cal_n=cal_n,h=h,due=begin+h,pred=pred,low=max(.01,lo-pad),high=min(.99,hi+pad),method=method)
+                    r=dict(model_revision="microburst1" if n==5 else None,origin="pre",p=anchor["p"],verified=False,raw_pred=raw,cal_factor=k,cal_n=cal_n,h=h,due=begin+h,pred=pred,low=max(.01,lo-pad),high=min(.99,hi+pad),method=method)
                     visual.append(r)
                 candidate=dict(n=n,ctx=ctx,end=end,created=now,f=anchor,visual=visual,slug=row[0]['slug'],count=count,pre=True,quote_stamp=f['stamp'])
                 if n!=5:
