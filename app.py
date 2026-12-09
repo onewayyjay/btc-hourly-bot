@@ -1973,6 +1973,70 @@ def price_visual581(f=None, forecasts=(), now=0, n=15, message='Waiting for fres
 PRICE_SPACING582={5:1,15:10,60:25}
 PRICE_PRELEAD583={5:(60,10),15:(120,15),60:(300,30)}
 
+def microburst_target(f,h,center):
+    """Experimental movement envelope, not a statistical confidence interval."""
+    p=f['p']; h=max(0.,float(h))
+    slope=max(abs(f.get('velocity',0)),abs(f.get('slow',0)),abs(f.get('micro') or 0),abs(f.get('mid_speed') or 0))
+    budget=min(.35,max(.04,2.5*max(0.,f.get('vol',0))*math.sqrt(h)+slope*8*(1-math.exp(-h/8))))
+    return max(.01,min(.99,p+max(-budget,min(budget,center-p))))
+
+
+def microburst_gate(state,slug,f,candidate):
+    """First direction is immediate; an opposite forecast needs fresh sustained evidence."""
+    if slug is not None and state.get('slug')!=slug:
+        state.clear(); state.update(slug=slug,primary=None,pending=None,since=None,last=None)
+    legs=trend_legs60(candidate)
+    if f is None or not legs:
+        state.update(pending=None,since=None,last=None)
+        return None,'No supported trend — forecast withdrawn'
+    stamp=f['stamp']; side=legs[0]['side']; last=state.get('last')
+    if last is not None and stamp<=last:
+        return (candidate,'Direction unchanged') if side==state.get('primary') else (None,'Waiting for fresh reversal evidence')
+    if last is not None and stamp-last>2.5: state.update(pending=None,since=None)
+    state['last']=stamp
+    if state.get('primary') is None or side==state['primary']:
+        state.update(primary=side,pending=None,since=None)
+        return candidate,'Direction supported'
+    sign=1 if side=='UP' else -1
+    momentum=f.get('micro') if f.get('micro') is not None else f.get('velocity',0)
+    if sign*momentum<=0:
+        state.update(pending=None,since=None)
+        return None,'Opposite projection lacks observed momentum'
+    if state.get('pending')!=side:
+        state.update(pending=side,since=stamp)
+    elif stamp-state['since']>=3:
+        state.update(primary=side,pending=None,since=None)
+        return candidate,'Reversal confirmed (experimental)'
+    return None,'Original forecast withdrawn — reversal confirmation pending'
+
+
+def microburst_withdraw(batch,now,status):
+    return dict(batch,visual=[],created=now,count=batch['count']+1,withdrawal=status)
+
+
+def microburst_track(log,row,now):
+    """Score published first-leg midpoint target; retain invalidation separately."""
+    for b in log:
+        trial=b.get('published_target')
+        if not trial or trial.get('result')!='Pending': continue
+        if row and row[0].get('slug')==b.get('slug'):
+            for x in row[2]:
+                if trial['last']<x[0]<=trial['due']:
+                    if x[0]-trial['last']>2.5: trial['gap']=True
+                    trial['last']=x[0]
+                    price=x[2] if trial['side']=='UP' else 1-x[2]
+                    if price>=trial['target']-1e-9:
+                        trial['result']='Target observed'; break
+        if trial['result']=='Pending' and now>=trial['due']:
+            trial['result']='Unverified (missing samples)' if trial['gap'] or trial['due']-trial['last']>2.5 else 'Target not observed'
+
+
+def microburst_register(batch):
+    legs=trend_legs60(batch)
+    if legs:
+        r=legs[0]; batch['published_target']=dict(side=r['side'],target=r['exit'],due=r['finish'],last=batch['f']['stamp'],gap=False,result='Pending')
+
+
 def forecast_changed602(old,new,n,now):
     legs=trend_legs60(new)
     if old is None: return bool(legs)
@@ -2102,7 +2166,7 @@ def learning_panel61():
 
 
 def calibrated_prediction601(f,h,records,n,ctx,lead=0,origin='current',learn_stamp=None):
-    if n==5: records=[r for r in records if r.get('model_revision')=='microburst2']
+    if n==5: records=[r for r in records if r.get('model_revision')=='microburst3']
     raw,lo,hi,method=cross_prediction59(f,h,records if origin=='current' else [],n,ctx,lead)
     p=f['p']; stamp=f['stamp'] if learn_stamp is None else learn_stamp
     if n==5 and f.get('micro') is not None and f.get('mid_speed') is not None:
@@ -2128,6 +2192,9 @@ def calibrated_prediction601(f,h,records,n,ctx,lead=0,origin='current',learn_sta
     k,count=calibration601(records,n,h,origin,f['verified'],stamp,p,raw)
     center=float(np.clip(p+k*(raw-p),.01,.99))
     center,learn_n,status=adaptive61(records,n,h,origin,f['verified'],stamp,p,raw,center)
+    if n==5:
+        center=microburst_target(f,h,center)
+        method+=' + movement envelope'
     return center,min(lo,p,center),max(hi,p,center),method+f' · shrink {k:.0%} ({count} rounds) · ML {status} ({learn_n})',raw,k,count
 
 def cross_summary59(batch):
@@ -2182,6 +2249,13 @@ def price_panel58(radar,row,n,now,data):
     log=history.setdefault((n,end),[])
     gate=state.setdefault('structural_gate',{}).setdefault(n,{})
     if n!=5 and f is None: structural_gate(gate,n,slug,None,None)
+    if n==5:
+        for (market, _), entries in history.items():
+            if market==5: microburst_track(entries,row,now)
+        if f is None:
+            _,gate['status']=microburst_gate(gate,slug,None,None)
+            if trend_legs60(batch):
+                batch['invalidated']=gate['status']; batch=microburst_withdraw(batch,now,gate['status']); batch.pop('published_target',None); rounds[n]=batch; log.append(batch)
     if f is not None:
         horizons=[h for h in PRICE_HORIZONS58[n] if f['remaining']>h+2 and (h>=15 or f.get('streaming')) and (n!=5 or f['stamp']+h-now>=2)]
         if horizons and (not batch or f['stamp']>batch.get('quote_stamp',batch['created'])):
@@ -2191,7 +2265,7 @@ def price_panel58(radar,row,n,now,data):
             for h in horizons:
                 baseline=price_prediction58(f,h,done,n)
                 center,low,high,method,raw,k,cal_n=calibrated_prediction601(f,h,done,n,ctx)
-                r=dict(model_revision="microburst2" if n==5 else None,raw_pred=raw,cal_factor=k,cal_n=cal_n,baseline_pred=baseline[0],baseline_low=baseline[1],baseline_high=baseline[2],origin="current",n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
+                r=dict(model_revision="microburst3" if n==5 else None,raw_pred=raw,cal_factor=k,cal_n=cal_n,baseline_pred=baseline[0],baseline_low=baseline[1],baseline_high=baseline[2],origin="current",n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
                 visual.append(dict(r))
             candidate=dict(n=n,ctx=ctx,end=end,count=count,created=now,f=dict(f),visual=visual,slug=slug,quote_stamp=f['stamp'])
             if n!=5:
@@ -2207,12 +2281,18 @@ def price_panel58(radar,row,n,now,data):
                     state['microburst_trial_stamp']=f['stamp']
                     for r in visual:
                         pending[(n,end,'research',f['stamp'],r['h'])]=dict(r,samples=list(r['samples']))
+            if n==5:
+                accepted,gate['status']=microburst_gate(gate,slug,f,candidate)
+                if accepted is None: candidate['visual']=[]; candidate['withdrawal']=gate['status']
+                if trend_legs60(batch) and not trend_legs60(candidate): batch['invalidated']=gate['status']
             if forecast_changed602(batch,candidate,n,now):
                 batch=candidate; rounds[n]=batch; log.append(batch)
+                if n==5: microburst_register(batch)
                 if n!=5:
                     for r in visual if trend_legs60(batch) else []:
                         pending[(n,end,count,r['h'])]=dict(r,samples=list(r['samples']))
     st.caption('Feed: '+('WebSocket · micro-trend enabled' if f and f.get('micro') is not None and f.get('mid_speed') is not None else 'WebSocket · warming up' if f and f.get('streaming') else 'REST fallback / warming up') )
+    if n==5: st.caption('5m stability: '+gate.get('status','Scanning'))
     if n==5 and f is None: st.caption('5m scan blocked: needs at least 7s of history, 8 distinct samples, recent synchronized quotes and spread at most 8 pp. Check feed diagnostics.')
     if n!=5: st.caption('Broader trend: '+(gate.get('status','Warming up') if f is not None else 'Stale / warming up — no active forecast'))
     st.caption(f"Continuous scanning · {sum(bool(trend_legs60(x)) for x in log)} supported forecast updates this round · minimum 10 pp / {trend_duration(n)}s · no fixed limit")
@@ -2220,7 +2300,8 @@ def price_panel58(radar,row,n,now,data):
         with st.expander('Current-round publication history',expanded=False):
             for old in reversed(log[-20:]):
                 legs=trend_legs60(old)
-                st.caption(f"Update {old['count']} · {max(0,int(end-old['created']))}s remaining at publication · "+(' / '.join(f"{r['side']} {r['entry']:.1%} → {r['exit']:.1%}" for r in legs) or 'Trend withdrawn'))
+                st.caption(f"Update {old['count']} · {max(0,int(end-old['created']))}s remaining at publication · "+(' / '.join(f"{r['side']} {r['entry']:.1%} → {r['exit']:.1%}" for r in legs) or old.get('withdrawal','Trend withdrawn')))
+                if n==5 and old.get('published_target'): st.caption('Target outcome: '+old['published_target']['result']+(' · '+old['invalidated'] if old.get('invalidated') else ''))
     if batch and trend_legs60(batch) and ((n==5 and f is not None and not batch.get('pre') and now<max(r['due'] for r in batch['visual'])) or (n!=5 and f is not None and horizons and gate.get('status','').endswith('established broader trend') and not batch.get('pre'))):
         visual=batch['visual']; original=batch['f']; age=max(0,int(now-batch['created']))
         expired=now>=max(r['due'] for r in visual)
@@ -2277,13 +2358,16 @@ def next_price_panel583(radar,row,n,now,start):
                     baseline=price_prediction58(baseline_anchor,h,[],n)
                     pred,lo,hi,method,raw,k,cal_n=calibrated_prediction601(anchor,h,st.session_state.get("price59_pre_done",[]),n,ctx,quote_lead,origin="pre",learn_stamp=now)
                     pad=f['vol']*math.sqrt(quote_lead)*.8
-                    r=dict(model_revision="microburst2" if n==5 else None,origin="pre",p=anchor["p"],verified=False,raw_pred=raw,cal_factor=k,cal_n=cal_n,h=h,due=begin+h,pred=pred,low=max(.01,lo-pad),high=min(.99,hi+pad),method=method)
+                    r=dict(model_revision="microburst3" if n==5 else None,origin="pre",p=anchor["p"],verified=False,raw_pred=raw,cal_factor=k,cal_n=cal_n,h=h,due=begin+h,pred=pred,low=max(.01,lo-pad),high=min(.99,hi+pad),method=method)
                     visual.append(r)
                 candidate=dict(n=n,ctx=ctx,end=end,created=now,f=anchor,visual=visual,slug=row[0]['slug'],count=count,pre=True,quote_stamp=f['stamp'])
                 if n!=5:
                     accepted,status=structural_gate(gate,n,row[0]['slug'],f,candidate)
                     gate['status']=status
                     if accepted is None: candidate['visual']=[]
+                if n==5:
+                    accepted,gate['status']=microburst_gate(gate,row[0]['slug'],f,candidate)
+                    if accepted is None: candidate['visual']=[]; candidate['withdrawal']=gate['status']
                 if forecast_changed602(batch,candidate,n,now):
                     batch=candidate; history.append(batch)
                     trials=st.session_state.setdefault('price59_pre_trials',{})
@@ -2292,6 +2376,12 @@ def next_price_panel583(radar,row,n,now,start):
                         trials[(n,end,count,r['h'])]=dict(r,n=n,slug=row[0]['slug'],begin=begin,last=begin,samples=[],gap=False,baseline_pred=baseline[0],baseline_low=max(.01,baseline[1]-pad),baseline_high=min(.99,baseline[2]+pad))
     st.caption('Feed: '+('WebSocket · micro-trend enabled' if f and f.get('micro') is not None and f.get('mid_speed') is not None else 'WebSocket · warming up' if f and f.get('streaming') else 'REST fallback / warming up'))
     st.caption(f"Opens {start.tz_convert('America/New_York').strftime('%I:%M:%S %p ET')} · continuous pre-opening scan · {len(history)} updates · minimum 10 pp / {trend_duration(n)}s · no fixed limit")
+    if n==5:
+        if f is None:
+            _,gate['status']=microburst_gate(gate,None,None,None)
+            if trend_legs60(batch):
+                batch=microburst_withdraw(batch,now,gate['status']); history.append(batch)
+        st.caption('5m stability: '+gate.get('status','Scanning'))
     if n!=5:
         if f is None: structural_gate(gate,n,None,None,None)
         st.caption('Broader trend: '+(gate.get('status','Warming up') if f is not None else 'Stale / warming up — no active forecast'))

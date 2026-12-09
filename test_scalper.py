@@ -6,9 +6,9 @@ import numpy as np
 
 def load():
     tree=ast.parse(Path(__file__).with_name('app.py').read_text())
-    names={'price_features58','trend_legs60','StreamingBooks','trend_duration','structural_gate','price_prediction58','lifecycle_path'}
+    names={'price_features58','trend_legs60','StreamingBooks','trend_duration','structural_gate','price_prediction58','lifecycle_path','microburst_gate','microburst_target','microburst_register','microburst_track','microburst_withdraw'}
     selected=[x for x in tree.body if isinstance(x,(ast.FunctionDef,ast.ClassDef)) and x.name in names]
-    ns=dict(np=np,math=math,time=time,json=json,threading=threading,deque=deque,MIN_TREND_MOVE=.10,MIN_TREND_SECONDS=7.,TREND_MINUTES_SECONDS={5:7,15:45,60:120})
+    ns=dict(np=np,math=math,time=time,json=json,threading=threading,deque=deque,MIN_TREND_MOVE=.10,MIN_TREND_SECONDS=3.,TREND_MINUTES_SECONDS={5:3,15:45,60:120})
     exec(compile(ast.Module(body=selected,type_ignores=[]),'app.py','exec'),ns)
     return ns
 N=load()
@@ -22,16 +22,16 @@ def test_duplicate_time():
     r=row(100); r[2].insert(-1,r[2][-2]); assert N['price_features58'](r,5,100) is None
 def test_thresholds():
     def batch(p,t): return {'f':{'p':.4,'stamp':100},'end':200,'visual':[{'due':100+t,'pred':p}]}
-    f=N['trend_legs60']; assert f(batch(.5,7)); assert not f(batch(.49,7)); assert not f(batch(.6,6))
+    f=N['trend_legs60']; assert f(batch(.5,3)); assert not f(batch(.49,3)); assert not f(batch(.6,2))
 def test_bad_delta():
     c=N['StreamingBooks'].__new__(N['StreamingBooks']); c.tokens={'a'}; c.lock=threading.Lock(); c.books={'a':({.4:10},{.6:10},time.time()-1)}; c.flow={}; c.messages=0; c.last_message=0
     c.message(None,json.dumps({'event_type':'price_change','timestamp':time.time()*1000,'price_changes':[{'asset_id':'a','side':'BUY','price':.4,'size':'NaN'}]})); assert c.books['a'][0][.4]==10
 
 def candidate(n,t,side='UP',duration=None):
-    h=duration or {5:7,15:45,60:120}[n]
+    h=duration or {5:3,15:45,60:120}[n]
     return {'n':n,'f':{'p':.5,'stamp':t},'end':t+1000,'visual':[{'due':t+h,'pred':.65 if side=='UP' else .35}]}
 def test_market_durations():
-    for n,h in [(5,7),(15,45),(60,120)]:
+    for n,h in [(5,3),(15,45),(60,120)]:
         assert N['trend_legs60'](candidate(n,100,duration=h))
         assert not N['trend_legs60'](candidate(n,100,duration=h-1))
 def test_structural_confirmation():
@@ -80,3 +80,66 @@ def test_lifecycle_no_invented_reversal():
     assert len(legs)==1 and legs[0]['boundary']
 def test_lifecycle_respects_duration():
     assert not N['lifecycle_path'](lifecycle_batch(60),100)
+
+
+def test_microburst_freshness():
+    r=row(100,1.1); assert N['price_features58'](r,5,100)['streaming']
+    r=row(100,0,.8); assert N['price_features58'](r,5,100)['streaming']
+    r=row(100); r[1]['up']['source']='REST'; f=N['price_features58'](r,5,100); assert f and not f['streaming'] and f['micro'] is None
+
+def test_microburst_gap():
+    r=row(100); r[2][:]=[x for x in r[2] if not 95<x[0]<98]; assert not N['price_features58'](r,5,100)['streaming']
+
+def test_microburst_lifecycle():
+    b=candidate(5,100,duration=3); assert N['lifecycle_path'](b,100); assert not N['lifecycle_path'](b,103)
+
+
+def test_short_warmup():
+    r=row(100); r[2][:]=[x for x in r[2] if x[0]>=92]; assert N['price_features58'](r,5,100) is not None
+
+def test_slow_quote_mode():
+    r=row(100,2.2); f=N['price_features58'](r,5,100); assert f and not f['streaming']
+
+
+def test_microburst_reversal_confirmation():
+    g=N['microburst_gate']; state={}
+    def step(t,side,m): return g(state,'a',dict(stamp=t,micro=m),candidate(5,t,side))[0]
+    assert step(100,'DOWN',-.01)
+    assert step(101,'UP',.01) is None
+    assert step(101,'UP',.01) is None
+    assert step(102,'UP',.01) is None
+    assert step(103,'UP',.01) is None
+    assert step(104,'UP',.01)
+
+
+def test_microburst_reversal_gap_and_opposing_momentum():
+    g=N['microburst_gate']; state={}
+    def step(t,side,m,slug='a'): return g(state,slug,dict(stamp=t,micro=m),candidate(5,t,side))[0]
+    assert step(100,'DOWN',-.01)
+    assert step(101,'UP',-.01) is None
+    assert step(102,'UP',.01) is None
+    assert step(106,'UP',.01) is None
+    g(state,'a',None,None)
+    assert step(107,'UP',.01) is None
+    assert step(108,'UP',.01,'b')
+
+
+def test_microburst_target_envelope():
+    f=dict(p=.5,vol=.001,velocity=.001,slow=.001)
+    assert N['microburst_target'](f,15,.9)<.6
+    assert N['microburst_target'](f,15,.1)>.4
+    assert N['microburst_target'](dict(f,vol=.1),15,.9)<=.85
+    assert N['microburst_target'](dict(f,p=.92),15,1)<=.99
+
+
+def test_microburst_target_tracking():
+    b=candidate(5,100); b.update(slug='a',count=1)
+    N['microburst_register'](b); b['invalidated']='withdrawn'
+    N['microburst_track']([b],({'slug':'a'},{},[(101,None,.51,.49),(102,None,.51,.49),(103,None,.51,.49)]),103)
+    assert b['published_target']['result']=='Target not observed'
+    assert b['invalidated']=='withdrawn'
+    c=candidate(5,100,'DOWN'); c['slug']='a'; N['microburst_register'](c)
+    N['microburst_track']([c],({'slug':'a'},{},[(101,None,.34,.66)]),101)
+    assert c['published_target']['result']=='Target observed'
+    d=candidate(5,100); N['microburst_register'](d); N['microburst_track']([d],None,104)
+    assert d['published_target']['result'].startswith('Unverified')
