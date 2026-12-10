@@ -2208,6 +2208,44 @@ def cross_summary59(batch):
     st.html('<div style="margin:8px 0;padding:8px;border:1px solid rgba(128,128,128,.25);border-radius:10px">'+items+'</div>')
     st.caption('Trend snapshot at publication. Endpoint timing is not an exact turning time; duration history is descriptive, not a guaranteed forecast.')
 
+def strategic_preview(candidate, row, extra, now, n):
+    """Shadow research: distinguish future modeled onset from target lead."""
+    if not candidate or not row or not candidate.get('f', {}).get('streaming'): return None
+    books=row[1]; window={5:5,15:15,60:30}[n]
+    btc=extra.get('pressure_ratio_'+str(window)); count=extra.get('pressure_count_'+str(window),0)
+    if btc is None or not math.isfinite(btc) or count<3: return None
+    if any(q.get('source')!='WebSocket' or not 0<=now-q['ts']<=2 for q in books.values()): return None
+    if abs(books['up']['ts']-books['down']['ts'])>1.5: return None
+    for leg in trend_legs60(candidate):
+        sign=1 if leg['side']=='UP' else -1
+        if leg['finish']-now<10 or sign*btc<.15: continue
+        b=books[leg['side'].lower()]; other=books['down' if sign==1 else 'up']
+        if b.get('trade_n',0)+other.get('trade_n',0)<3: continue
+        flow=(b.get('flow',0)-other.get('flow',0))/2
+        if flow<.10: continue
+        depth=(b.get('depth',0)-other.get('depth',0))/2
+        if b['ask']-b['bid']>.05: continue
+        # These scores are descriptive, not estimated probabilities.
+        return dict(side=leg['side'],target=leg['exit'],anchor=leg['entry'],start=leg['start'],due=leg['finish'],published=now,slug=candidate['slug'],end=candidate['end'],btc=btc,flow=flow,depth=depth,onset_lead=leg['start']-now,target_lead=leg['finish']-now)
+    return None
+
+
+def strategic_panel(candidate,row,extra,now,n):
+    st.markdown('**Strategic intelligence · advance watch (paper research)**')
+    preview=strategic_preview(candidate,row,extra,now,n)
+    if not preview:
+        st.caption('No fresh qualifying advance watch. Requires executed flow on both markets and a modeled target at least 10s ahead.')
+        return
+    r=preview
+    st.write(f"{r['side']} · modeled {r['anchor']:.1%} → {r['target']:.1%} · target in {r['target_lead']:.0f}s")
+    st.caption(f"Modeled target countdown: {countdown_label592((max(0,int(r['end']-r['due'])),max(0,int(r['end']-r['due']))))} · BTC executed imbalance {r['btc']:+.2f} · aligned contract flow {r['flow']:+.2f} · displayed depth {r['depth']:+.2f}")
+    if r['onset_lead']>=10:
+        st.caption(f"Modeled onset at least 10s ahead ({r['onset_lead']:.0f}s); actual onset unknown.")
+    else:
+        st.caption('Target lead only — model does not establish 10s advance notice of trend onset.')
+    st.caption('Executed flow supports the hypothesis; displayed depth is context only. Cancellation attribution, crowd intent and actual lead time are unverified.')
+
+
 def price_panel58(radar,row,n,now,data):
     state=st.session_state.setdefault('price58',{'pending':{},'done':[],'latest':{}}); pending=state['pending']; done=state['done']; latest=state['latest']
     st.markdown('**Current round · Predictive Trend Intelligence**')
@@ -2256,6 +2294,7 @@ def price_panel58(radar,row,n,now,data):
             _,gate['status']=microburst_gate(gate,slug,None,None)
             if trend_legs60(batch):
                 batch['invalidated']=gate['status']; batch=microburst_withdraw(batch,now,gate['status']); batch.pop('published_target',None); rounds[n]=batch; log.append(batch)
+    strategic_candidate=None
     if f is not None:
         horizons=[h for h in PRICE_HORIZONS58[n] if f['remaining']>h+2 and (h>=15 or f.get('streaming')) and (n!=5 or f['stamp']+h-now>=2)]
         if horizons and (not batch or f['stamp']>batch.get('quote_stamp',batch['created'])):
@@ -2268,6 +2307,7 @@ def price_panel58(radar,row,n,now,data):
                 r=dict(model_revision="microburst3" if n==5 else None,raw_pred=raw,cal_factor=k,cal_n=cal_n,baseline_pred=baseline[0],baseline_low=baseline[1],baseline_high=baseline[2],origin="current",n=n,h=h,slug=slug,p=f['p'],feature=f['feature'],verified=f['verified'],created=f['stamp'],due=f['stamp']+h,last=f['stamp'],samples=[f['p']],gap=False,pred=center,low=low,high=high,method=method)
                 visual.append(dict(r))
             candidate=dict(n=n,ctx=ctx,end=end,count=count,created=now,f=dict(f),visual=visual,slug=slug,quote_stamp=f['stamp'])
+            strategic_candidate=dict(candidate,visual=list(visual))
             if n!=5:
                 accepted,status=structural_gate(gate,n,slug,f,candidate)
                 gate['status']=status
@@ -2291,6 +2331,7 @@ def price_panel58(radar,row,n,now,data):
                 if n!=5:
                     for r in visual if trend_legs60(batch) else []:
                         pending[(n,end,count,r['h'])]=dict(r,samples=list(r['samples']))
+    strategic_panel(strategic_candidate,row,radar.feed.extras(),time.time(),n)
     st.caption('Feed: '+('WebSocket · micro-trend enabled' if f and f.get('micro') is not None and f.get('mid_speed') is not None else 'WebSocket · warming up' if f and f.get('streaming') else 'REST fallback / warming up') )
     if n==5: st.caption('5m stability: '+gate.get('status','Scanning'))
     if n==5 and f is None: st.caption('5m scan blocked: needs at least 7s of history, 8 distinct samples, recent synchronized quotes and spread at most 8 pp. Check feed diagnostics.')
